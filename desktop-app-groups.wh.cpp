@@ -158,6 +158,8 @@ In this Settings tab:
 - **Animation length:** how long the popup takes to open (200 milliseconds
   by default; closing takes three quarters of that).
 - **Animate the popup** when it opens and closes.
+- **Hide the icon while its popup is open:** the group's icon disappears from
+  the desktop when you open it, and comes back when the popup closes.
 - **Keep group data inside the group folders:** off by default. Turn it on
   if your desktop is synced between PCs (for example with OneDrive) and you
   want your groups to stay groups everywhere.
@@ -887,6 +889,11 @@ Made for Windows 11.
   $description:uk-UA: "Скільки часу відкривається вікно. Закриття триває три чверті цього часу."
   $description:zh-CN: "弹出窗口打开所需的时间。关闭所需时间为其四分之三。"
   $description:zh-TW: "快顯視窗開啟所需的時間。關閉所需時間為其四分之三。"
+- hideOpenIcon: true
+  $name: "Hide the icon while its popup is open"
+  $name:pl-PL: "Ukryj ikonę, gdy okienko jest otwarte"
+  $description: "The group's (or folder's) icon and name disappear from the desktop when its popup opens, and come back when it closes."
+  $description:pl-PL: "Ikona i nazwa grupy (lub folderu) znikają z pulpitu po otwarciu okienka i wracają po jego zamknięciu."
 - groupDataInFolder: false
   $name: "Keep group data inside the group folders (for syncing)"
   $name:de-DE: "Gruppendaten in den Gruppenordnern speichern (zum Synchronisieren)"
@@ -954,6 +961,8 @@ Made for Windows 11.
 #include <dwrite.h>          // the Start menu does (see RenderTextMask)
 #include <wincodec.h>        // WIC: saving pictures as PNG
 #include <wrl/client.h>      // ComPtr: releases COM objects for us automatically
+
+#include <emmintrin.h>       // SSE2: handling several colour values at once
 
 #include <windhawk_utils.h>  // WindhawkUtils::SetWindowSubclassFromAnyThread
 
@@ -1703,6 +1712,7 @@ struct {
     bool blurredPopup;
     int popupOpacity;  // 0 to 100.
     bool animatePopup;
+    bool hideOpenIcon;  // Hide a group's icon while its popup is open.
     int openMilliseconds;   // How long the popup takes to open (closing
                             // takes three quarters of this).
     int maxIconRows;        // Rows shown before scrolling, with icons...
@@ -1750,6 +1760,7 @@ void LoadSettings() {
     g_languageIndex = FindLanguage(language);
     Wh_FreeStringSetting(language);
     g_settings.animatePopup = Wh_GetIntSetting(L"animatePopup") != 0;
+    g_settings.hideOpenIcon = Wh_GetIntSetting(L"hideOpenIcon") != 0;
     g_dataInFolder = Wh_GetIntSetting(L"groupDataInFolder") != 0;
 }
 
@@ -1893,6 +1904,96 @@ void LogDesktopIcons(HWND list) {
     } else {
         Wh_Log(L"The desktop didn't respond");
     }
+}
+
+// --- Hiding the open group's icon --------------------------------------------
+//
+// While a group's popup is open, its icon can be hidden. Nothing about the
+// folder changes: the icon list asks its parent (DefView) how to draw each
+// icon (NM_CUSTOMDRAW), and for this one we answer "don't draw it" (see
+// DefViewSubclassProc in section 10). So it keeps its place, and if the mod or
+// Explorer stops, the icon is simply drawn again.
+//
+// Icons are known by number, which can change if other icons come or go, so
+// the label is remembered too. While renaming there are two labels, as the
+// list shows the new one a moment later. There can be more than one hidden
+// icon, as one group can still be closing while another opens. (Desktop's
+// thread only.)
+
+struct HiddenIcon {
+    int id;     // To tell them apart; see HideOpenIcon.
+    int index;
+    std::wstring name;
+    std::wstring newName;  // The new name, if the group was renamed.
+};
+std::vector<HiddenIcon> g_hiddenIcons;
+
+bool IsNameOf(const HiddenIcon& icon, const std::wstring& label) {
+    return !label.empty() && (label == icon.name || label == icon.newName);
+}
+
+// The hidden icon's current number, or -1.
+int FindHiddenIcon(HWND list, HiddenIcon& icon) {
+    if (IsNameOf(icon, GetIconName(list, icon.index))) {
+        return icon.index;
+    }
+    LRESULT count = 0;
+    SendToList(list, LVM_GETITEMCOUNT, 0, 0, &count);
+    for (int i = 0; i < (int)count; i++) {
+        if (IsNameOf(icon, GetIconName(list, i))) {
+            icon.index = i;
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool IsIconHidden(HWND list, int index) {
+    for (const HiddenIcon& icon : g_hiddenIcons) {
+        if (icon.index == index && IsNameOf(icon, GetIconName(list, index))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RedrawIcon(HWND list, int index) {
+    RECT rect = {};
+    rect.left = LVIR_BOUNDS;
+    LRESULT ok = 0;
+    if (index >= 0 && SendToList(list, LVM_GETITEMRECT, index, (LPARAM)&rect, &ok) && ok) {
+        InflateRect(&rect, 4, 4);
+        InvalidateRect(list, &rect, TRUE);
+    } else {
+        InvalidateRect(list, nullptr, TRUE);
+    }
+    UpdateWindow(list);  // Now, so it's in step with the popup's animation.
+}
+
+// Hides an icon. Returns a number for showing it again with RestoreOpenIcon.
+int HideOpenIcon(HWND list, int index, const std::wstring& name) {
+    static int lastId = 0;
+    int id = ++lastId;
+    g_hiddenIcons.push_back({id, index, name, L""});
+    RedrawIcon(list, index);
+    return id;
+}
+
+// Shows it again, and sets `id` to 0. Does nothing if it's 0 already.
+void RestoreOpenIcon(int& id) {
+    for (size_t i = 0; i < g_hiddenIcons.size(); i++) {
+        if (g_hiddenIcons[i].id != id) {
+            continue;
+        }
+        HiddenIcon icon = g_hiddenIcons[i];
+        g_hiddenIcons.erase(g_hiddenIcons.begin() + i);
+        HWND list = g_desktopList;
+        if (list && IsWindow(list)) {
+            RedrawIcon(list, FindHiddenIcon(list, icon));
+        }
+        break;
+    }
+    id = 0;
 }
 
 // ---- 4. Desktop icons as files ----------------------------------------------
@@ -2046,6 +2147,7 @@ bool CanBeGrouped(const DesktopItem& item) {
 
 UINT g_msgGetItemPosition = 0;  // lParam: std::shared_ptr<PositionRequest>*
 UINT g_msgPlaceItem = 0;        // lParam: Placement*
+UINT g_msgAnimate = 0;          // The next animation frame (section 9).
 UINT g_msgStopPlacing = 0;      // Clears the to-do list (when the mod stops).
 constexpr UINT_PTR kPlacementTimer = 0x5DA6;  // An unusual number, to avoid
                                               // clashing with DefView's timers.
@@ -2053,6 +2155,7 @@ constexpr UINT_PTR kPlacementTimer = 0x5DA6;  // An unusual number, to avoid
 void RegisterPlacementMessages() {
     g_msgGetItemPosition = RegisterWindowMessageW(L"DesktopAppGroups_GetItemPosition");
     g_msgPlaceItem = RegisterWindowMessageW(L"DesktopAppGroups_PlaceItem");
+    g_msgAnimate = RegisterWindowMessageW(L"DesktopAppGroups_Animate");
     g_msgStopPlacing = RegisterWindowMessageW(L"DesktopAppGroups_StopPlacing");
 }
 
@@ -3485,7 +3588,7 @@ double TotalOpacity(const std::vector<Pixel>& pixels) {
 // compare. Shrunk to the same size, the same icon covers about the same
 // amount either way; if the big one covers much less, it's a small icon in a
 // box, and we enlarge the 48x48 one smoothly instead, like the Start menu.
-IconImage LoadItemIcon(const std::wstring& path, int pixels) {
+IconImage LoadItemIconFromWindows(const std::wstring& path, int pixels) {
     IconImage image;
     if (pixels <= 0) {
         return image;
@@ -3515,7 +3618,43 @@ IconImage LoadItemIcon(const std::wstring& path, int pixels) {
     return image;
 }
 
-// Draws the whole group icon at one size.
+// The same, but remembered, so opening a group again is instant. An icon is
+// fetched again if its file changed, or after an hour. (The desktop's thread
+// and the group watcher both use this, hence the lock.)
+IconImage LoadItemIcon(const std::wstring& path, int pixels) {
+    struct Remembered {
+        ULONGLONG fileTime;
+        ULONGLONG loadedAt;
+        IconImage icon;
+    };
+    static std::mutex lock;
+    static std::map<std::wstring, Remembered> icons;
+
+    WIN32_FILE_ATTRIBUTE_DATA file = {};
+    GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &file);
+    ULONGLONG fileTime = ((ULONGLONG)file.ftLastWriteTime.dwHighDateTime << 32) |
+                         file.ftLastWriteTime.dwLowDateTime;
+    ULONGLONG now = GetTickCount64();
+    std::wstring key = std::to_wstring(pixels) + L"|" + path;
+    {
+        std::lock_guard<std::mutex> hold(lock);
+        auto found = icons.find(key);
+        if (found != icons.end() && found->second.fileTime == fileTime &&
+            now - found->second.loadedAt < 60 * 60 * 1000) {
+            return found->second.icon;
+        }
+    }
+    IconImage icon = LoadItemIconFromWindows(path, pixels);
+    if (icon.size > 0) {
+        std::lock_guard<std::mutex> hold(lock);
+        if (icons.size() >= 400) {
+            icons.clear();  // Don't let it grow forever.
+        }
+        icons[key] = {fileTime, now, icon};
+    }
+    return icon;
+}
+
 // A colour `amount` (0 to 1) of the way from `from` to `to`.
 COLORREF MixColors(COLORREF from, COLORREF to, float amount) {
     auto mix = [&](BYTE a, BYTE b) { return (BYTE)std::lround(a + (b - a) * amount); };
@@ -4702,8 +4841,55 @@ struct PopupItem {
     TextMask detailMask;
 };
 
+// Everything the opening and closing animation needs. It's separate from the
+// rest of the popup, so that when you open another group, the previous one can
+// carry on closing on its own (see g_closingStages).
+struct StageState {
+    int animation = 0;            // 0 = none, 1 = opening, 2 = closing.
+    double animationStart = 0;    // See PreciseMilliseconds.
+    float visibility = 1;         // 0 = looks like the group's icon, 1 = the
+                                  // popup. In between, one fades to the other.
+    float closeFrom = 1;          // The visibility closing started from.
+    std::shared_ptr<IconCanvas> snapshot;  // The popup, drawn once for the
+                                           // whole animation.
+    IconImage morphIcon;          // The group's icon at its size on the desktop,
+    IconImage morphIconBig;       // and a big one, for while it's growing.
+    RECT currentRect = {};        // Where the animated popup is right now...
+    RECT closeFromRect = {};      // ...and where it was when closing started.
+    HWND stage = nullptr;         // The window the animation plays in...
+    RECT stageRect = {};          // ...its position on screen...
+    HDC stageDc = nullptr;        // ...and the picture shown in it.
+    HBITMAP stageBitmap = nullptr;
+    HGDIOBJ stageOldBitmap = nullptr;
+    Pixel* stagePixels = nullptr;
+    double stageFadeStart = 0;    // When the stage started fading out over the
+                                  // finished popup (0 = it isn't).
+    std::vector<Pixel> backdrop;  // What's behind the popup, blurred, one pixel
+    int backdropCell = 0;         // for each square of this many...
+    int backdropWidth = 0, backdropHeight = 0;
+    RECT backdropRect = {};       // ...and the part of the screen it covers.
+    std::vector<Pixel> stageBackdrop;  // The same, at the stage's full size.
+    std::vector<Pixel> labelPixels;  // The icon's label and highlight, as they
+    RECT labelRect = {};             // looked on the desktop, and where.
+    float labelOpacity = 0;          // They fade out while opening, and back in
+    float labelFrom = 0;             // while closing (from this opacity).
+    RECT iconRect = {};           // The group's icon on screen...
+    RECT fullRect = {};           // ...and the popup's full position.
+    COLORREF stageColor = 0;      // The popup's background colour, how strong
+    float stageStrength = 1;      // it is over the blur, and how round its
+    float stageRadius = 8;        // corners are.
+    int outlineWidth = 1;         // The thin outline Windows draws around the
+    int outlineShade = 117;       // real popup: its width, shade of grey, and
+    float outlineStrength = 0.64f;  // strength. The stage draws the same.
+    std::shared_ptr<std::vector<Pixel>> look;  // A picture of the real popup, if
+                                  // there is one (see "The popup's real look").
+    size_t snapshotHash = 0;      // Tells whether its contents changed.
+    int hiddenIconId = 0;         // The desktop icon hidden for this popup.
+    std::wstring stagePath;       // Which group it is.
+};
+
 // Everything the popup needs. Only touched on the desktop's thread.
-struct {
+struct : StageState {
     std::wstring title;
     std::wstring folderPath;      // Which group (or folder) is showing.
     bool isGroup = true;          // False for other folders.
@@ -4735,11 +4921,6 @@ struct {
     bool glass = false;           // Using the blurred background.
     SIZE layoutSize = {};         // The popup's full size. While it's
                                   // animating, the window is smaller.
-    int animation = 0;            // 0 = none, 1 = opening, 2 = closing.
-    ULONGLONG animationStart = 0;
-    RECT iconRect = {};           // The group's icon on screen...
-    RECT fullRect = {};           // ...and the popup's full position.
-    float contentOpacity = 1;     // Fades the contents in and out.
     RECT itemRect = {};           // The group's icon and label on screen.
     RECT workArea = {};           // The screen, minus the taskbar.
     int columns = 4;              // Layout settings for this group
@@ -5145,7 +5326,14 @@ void ResetItemIcons() {
     }
 }
 
+void CloseStage(StageState& stage);  // Below, with the opening and closing animation.
+
 void FreePopupResources() {
+    CloseStage(g_popup);
+    g_popup.backdrop.clear();
+    g_popup.look.reset();
+    g_popup.labelPixels.clear();
+    g_popup.labelOpacity = 0;
     g_popup.items.clear();
     for (HFONT* font : {&g_popup.titleFont, &g_popup.labelFont, &g_popup.symbolFont}) {
         if (*font) {
@@ -5175,7 +5363,10 @@ void FreePopupResources() {
     g_popup.contextMenu2 = nullptr;
     g_popup.contextMenu3 = nullptr;
     g_popup.animation = 0;
-    g_popup.contentOpacity = 1;
+    g_popup.visibility = 1;
+    g_popup.snapshot.reset();
+    g_popup.morphIcon = {};
+    g_popup.morphIconBig = {};
     g_popup.trackingMouse = false;
 }
 
@@ -5198,9 +5389,18 @@ void FreePopupResources() {
 // animations smooth.
 
 // The Direct2D and DirectWrite "factories", which make everything else.
-// Created on first use, and released when the mod unloads.
-ComPtr<ID2D1Factory> g_d2dFactory;
-ComPtr<IDWriteFactory> g_writeFactory;
+// Created on first use, and released when the mod unloads
+// (ReleaseTextFactories, called from Wh_ModUninit).
+//
+// [[clang::no_destroy]]: when Explorer itself exits (a restart, signing out
+// or shutting down), Windhawk doesn't call Wh_ModUninit, and C++ would
+// release these automatically at the very end. By then Windows has already
+// stopped Explorer's other threads, and releasing them could get stuck on a
+// lock one of those threads held, hanging or crashing Explorer as it exits.
+// This tells C++ not to: Windows reclaims everything when Explorer exits
+// anyway.
+[[clang::no_destroy]] ComPtr<ID2D1Factory> g_d2dFactory;
+[[clang::no_destroy]] ComPtr<IDWriteFactory> g_writeFactory;
 std::mutex g_textLock;  // In case two threads draw text at once.
 
 bool EnsureTextFactories() {
@@ -5319,8 +5519,8 @@ TextMask RenderTextMaskWithGdi(HFONT font, const std::wstring& text, int width, 
 
 // Works out the coverage of `text` drawn in a `width` x `height` box. `font`
 // and `format` are as for GDI's DrawText (see CreateTextLayout).
-TextMask RenderTextMask(HFONT font, const std::wstring& text, int width, int height,
-                        UINT format) {
+TextMask RenderNewTextMask(HFONT font, const std::wstring& text, int width, int height,
+                           UINT format) {
     TextMask mask;
     if (width <= 0 || height <= 0) {
         return mask;
@@ -5385,6 +5585,26 @@ TextMask RenderTextMask(HFONT font, const std::wstring& text, int width, int hei
     DeleteObject(bitmap);
 
     return drawn ? mask : RenderTextMaskWithGdi(font, text, width, height, format);
+}
+
+// The same, but remembered, so it's only worked out once. (Desktop's thread
+// only.)
+TextMask RenderTextMask(HFONT font, const std::wstring& text, int width, int height,
+                        UINT format) {
+    static std::map<std::wstring, TextMask> masks;
+    LOGFONTW logFont = {};
+    GetObjectW(font, sizeof(logFont), &logFont);
+    std::wstring key = std::to_wstring(width) + L"|" + std::to_wstring(height) + L"|" +
+                       std::to_wstring(format) + L"|" + std::to_wstring(logFont.lfHeight) + L"|" +
+                       std::to_wstring(logFont.lfWeight) + L"|" + logFont.lfFaceName + L"|" + text;
+    auto found = masks.find(key);
+    if (found != masks.end()) {
+        return found->second;
+    }
+    if (masks.size() >= 500) {
+        masks.clear();
+    }
+    return masks[key] = RenderNewTextMask(font, text, width, height, format);
 }
 
 // Draws one app: an optional rounded background, the icon, and the name
@@ -5469,49 +5689,62 @@ RECT FloatingCellRect() {
 // For the open/close animation: resizes the finished picture to the window's
 // current size, and fades it. Each target pixel blends the four nearest
 // source pixels ("bilinear" sampling), so it looks smooth rather than blocky.
+// (Whole-number arithmetic, as this runs for every pixel of every frame.)
 std::vector<Pixel> ScaleAndFade(const IconCanvas& canvas, int width, int height,
                                 float opacity) {
     std::vector<Pixel> result((size_t)width * height);
     const std::vector<Pixel>& source = canvas.Pixels();
     int sourceWidth = canvas.Width(), sourceHeight = canvas.Height();
+    int strength = (int)std::lround(std::clamp(opacity, 0.0f, 1.0f) * 256);
+    if (strength == 0) {
+        return result;
+    }
+
+    // Which two source positions each target position is between, and how far
+    // along it is (0 to 256).
+    struct Sample {
+        int first, second, amount;
+    };
+    auto samples = [](int from, int to) {
+        std::vector<Sample> list(to);
+        for (int i = 0; i < to; i++) {
+            float position =
+                std::clamp((i + 0.5f) * from / to - 0.5f, 0.0f, (float)(from - 1));
+            int first = (int)position;
+            list[i] = {first, std::min(first + 1, from - 1),
+                       (int)((position - first) * 256)};
+        }
+        return list;
+    };
+    std::vector<Sample> columns = samples(sourceWidth, width);
+    std::vector<Sample> rows = samples(sourceHeight, height);
 
     for (int y = 0; y < height; y++) {
-        float sourceY = std::clamp((y + 0.5f) * sourceHeight / height - 0.5f, 0.0f,
-                                   (float)(sourceHeight - 1));
-        int y0 = (int)sourceY, y1 = std::min(y0 + 1, sourceHeight - 1);
-        float fy = sourceY - y0;
+        const Pixel* upper = &source[(size_t)rows[y].first * sourceWidth];
+        const Pixel* lower = &source[(size_t)rows[y].second * sourceWidth];
+        int fy = rows[y].amount;
+        Pixel* target = &result[(size_t)y * width];
         for (int x = 0; x < width; x++) {
-            float sourceX = std::clamp((x + 0.5f) * sourceWidth / width - 0.5f, 0.0f,
-                                       (float)(sourceWidth - 1));
-            int x0 = (int)sourceX, x1 = std::min(x0 + 1, sourceWidth - 1);
-            float fx = sourceX - x0;
-
-            const Pixel& a = source[(size_t)y0 * sourceWidth + x0];
-            const Pixel& b = source[(size_t)y0 * sourceWidth + x1];
-            const Pixel& c = source[(size_t)y1 * sourceWidth + x0];
-            const Pixel& d = source[(size_t)y1 * sourceWidth + x1];
-            auto mix = [&](BYTE Pixel::*channel) {
-                float top = a.*channel + (b.*channel - a.*channel) * fx;
-                float bottom = c.*channel + (d.*channel - c.*channel) * fx;
-                return (BYTE)std::lround((top + (bottom - top) * fy) * opacity);
+            const Sample& column = columns[x];
+            const Pixel &a = upper[column.first], &b = upper[column.second];
+            const Pixel &c = lower[column.first], &d = lower[column.second];
+            int fx = column.amount;
+            auto mix = [&](int pa, int pb, int pc, int pd) {
+                int top = pa * (256 - fx) + pb * fx;
+                int bottom = pc * (256 - fx) + pd * fx;
+                int value = (top * (256 - fy) + bottom * fy + 32768) >> 16;
+                return (BYTE)((value * strength + 128) >> 8);
             };
-            result[(size_t)y * width + x] = {mix(&Pixel::b), mix(&Pixel::g),
-                                             mix(&Pixel::r), mix(&Pixel::a)};
+            target[x] = {mix(a.b, b.b, c.b, d.b), mix(a.g, b.g, c.g, d.g),
+                         mix(a.r, b.r, c.r, d.r), mix(a.a, b.a, c.a, d.a)};
         }
     }
     return result;
 }
 
-void PaintPopup(HWND window, HDC screen) {
-    RECT client;
-    GetClientRect(window, &client);
-    if (client.right <= 0 || client.bottom <= 0 || g_popup.layoutSize.cx <= 0) {
-        return;
-    }
+// Draws the popup at its full size.
+IconCanvas RenderPopup() {
     PopupColors colors = GetPopupColors();
-
-    // Always draw the popup at its full size. While it's animating, the
-    // window is smaller, and the finished picture is scaled down to fit.
     int fullWidth = g_popup.layoutSize.cx, fullHeight = g_popup.layoutSize.cy;
     IconCanvas canvas(fullWidth, fullHeight);
 
@@ -5663,14 +5896,27 @@ void PaintPopup(HWND window, HDC screen) {
                                colors.text, 1.0f, (float)Px(1));
     }
 
-    // Copy the canvas to the screen (scaled and faded, if animating). Its
-    // see-through pixels stay see-through, which is what lets the blur show.
-    std::vector<Pixel> scaled;
-    const Pixel* finished = canvas.Pixels().data();
-    if (client.right != fullWidth || client.bottom != fullHeight ||
-        g_popup.contentOpacity < 1) {
-        scaled = ScaleAndFade(canvas, client.right, client.bottom, g_popup.contentOpacity);
-        finished = scaled.data();
+    return canvas;
+}
+
+void PaintPopup(HWND window, HDC screen) {
+    RECT client;
+    GetClientRect(window, &client);
+    if (client.right <= 0 || client.bottom <= 0 || g_popup.layoutSize.cx <= 0) {
+        return;
+    }
+
+    // Copy the popup to the screen. Its see-through pixels stay see-through,
+    // which is what lets the blur show. (While it's opening or closing, this
+    // window is out of sight, and the snapshot is what it looks like.)
+    std::vector<Pixel> pixels;
+    if (g_popup.animation && g_popup.snapshot) {
+        pixels = g_popup.snapshot->Pixels();
+    } else {
+        pixels = RenderPopup().Pixels();
+    }
+    if (client.right != g_popup.layoutSize.cx || client.bottom != g_popup.layoutSize.cy) {
+        return;
     }
 
     BITMAPINFO info = {};
@@ -5685,7 +5931,7 @@ void PaintPopup(HWND window, HDC screen) {
     if (!buffer || !bits) {
         return;
     }
-    memcpy(bits, finished, (size_t)client.right * client.bottom * sizeof(Pixel));
+    memcpy(bits, pixels.data(), (size_t)client.right * client.bottom * sizeof(Pixel));
     HDC dc = CreateCompatibleDC(screen);
     HGDIOBJ previousBitmap = SelectObject(dc, buffer);
     BitBlt(screen, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
@@ -5774,6 +6020,12 @@ void RenameGroup(const std::wstring& typedName) {
         return;
     }
 
+    for (HiddenIcon& icon : g_hiddenIcons) {
+        if (icon.id == g_popup.hiddenIconId) {
+            icon.newName = newName;
+        }
+    }  // Keep its icon hidden under the new name too.
+
     // IFileOperation again, so Ctrl+Z on the desktop undoes the rename.
     ComPtr<IFileOperation> operation;
     ComPtr<IShellItem> folder;
@@ -5797,6 +6049,7 @@ void RenameGroup(const std::wstring& typedName) {
     Wh_Log(L"Renamed group \"%s\" to \"%s\"", oldName.c_str(), newName.c_str());
     g_popup.folderPath = newPath;
     g_popup.title = newName;
+    g_popup.labelPixels.clear();  // It shows the old name.
     // The apps' paths include the folder name, so update those too.
     for (PopupItem& item : g_popup.items) {
         item.path = newPath + item.path.substr(oldPath.size());
@@ -5957,6 +6210,7 @@ void DragAppOut(HWND window, int index) {
     g_popup.draggingOut = true;
     g_draggingFromPopup = true;
     ShowWindow(window, SW_HIDE);
+    RestoreOpenIcon(g_popup.hiddenIconId);  // The popup is out of sight, so show the group again.
 
     DWORD effect = DROPEFFECT_NONE;
     HRESULT result = SHDoDragDrop(window, data.Get(), nullptr,
@@ -6327,6 +6581,7 @@ void ShowContextMenu(HWND window, const std::wstring& path, POINT screenPoint) {
     // it now, and destroy it after the command has run.
     CloseSettingsPanel();
     ShowWindow(window, SW_HIDE);
+    RestoreOpenIcon(g_popup.hiddenIconId);
 
 
     // Any windows the command opens (like Properties, or "Are you sure?")
@@ -6358,11 +6613,64 @@ void ShowContextMenu(HWND window, const std::wstring& path, POINT screenPoint) {
 //
 // Like a Start menu folder, the popup grows out of the group's icon as it
 // opens, with its contents fading in, and shrinks back into the icon as it
-// closes. A timer moves the window a step at a time (about 60 times a
-// second). How far along it should be is worked out from the time since the
-// animation started, so it takes the same time even if a step runs late.
+// closes. It takes one step for each frame the screen shows. How far along it
+// should be is worked out from the time since the animation started, so it
+// takes the same time even if a step runs late.
+//
+// The icon itself is part of it: the first frame looks just like the icon on
+// the desktop, which then turns into the popup (see g_popup.visibility).
+//
+// Resizing a blurred window for every frame is slow work for Windows, and
+// makes the motion stutter. So the real popup stays at its full size, out of
+// sight ("cloaked"), and the animation plays in a simple see-through window
+// in front, the "stage", which never moves or changes size. At the end the
+// stage fades out over the real popup.
+//
+// The stage can't have Windows' own blur, so we make one: a picture of the
+// screen behind the popup, taken before it opens and blurred.
 
-constexpr UINT_PTR kOpenCloseTimer = 2;
+// The time, finely enough for smooth motion. (GetTickCount64 only moves on
+// about every 16 milliseconds.)
+double PreciseMilliseconds() {
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    return now.QuadPart * 1000.0 / frequency.QuadPart;
+}
+
+// Turns a picture into a number, which changes if the picture does.
+size_t HashPixels(const std::vector<Pixel>& pixels) {
+    size_t hash = 1469598103934665603ull;
+    for (const Pixel& p : pixels) {
+        hash = (hash ^ (p.b | p.g << 8 | p.r << 16 | (size_t)p.a << 24)) * 1099511628211ull;
+    }
+    return hash;
+}
+
+// Gets everything the animation shows ready beforehand (fetching the apps'
+// icons is the slow part), so no frame has to wait for it.
+void PrepareAnimation() {
+    g_popup.snapshot = std::make_shared<IconCanvas>(RenderPopup());
+    g_popup.snapshotHash = HashPixels(g_popup.snapshot->Pixels());
+    g_popup.morphIcon = {};
+    g_popup.morphIconBig = {};
+    if (!g_settings.hideOpenIcon) {
+        return;  // The real icon stays on the desktop, so don't draw a second.
+    }
+    int size = std::min(g_popup.iconRect.right - g_popup.iconRect.left,
+                        g_popup.iconRect.bottom - g_popup.iconRect.top);
+    if (size <= 0) {
+        return;
+    }
+    g_popup.morphIconBig = LoadItemIcon(g_popup.folderPath, std::max(256, size));
+    int side = 0;
+    std::vector<Pixel> pixels = LoadIconPixels(g_popup.folderPath, size, &side);
+    if (!pixels.empty() && side == size) {
+        g_popup.morphIcon.pixels = pixels;
+        g_popup.morphIcon.size = side;
+    }
+}
+
 // How long opening takes is a setting ("Animation length"); closing takes
 // three quarters of that, as closing should feel quicker.
 int OpenCloseMilliseconds(bool opening) {
@@ -6376,40 +6684,828 @@ RECT BlendRects(const RECT& from, const RECT& to, float progress) {
             blend(from.bottom, to.bottom)};
 }
 
-void StepOpenClose(HWND window) {
-    bool opening = g_popup.animation == 1;
-    int duration = OpenCloseMilliseconds(opening);
-    float time = std::min(1.0f, (GetTickCount64() - g_popup.animationStart) / (float)duration);
+constexpr double kStageFadeMilliseconds = 150;
 
-    // "Easing" curves, so the motion doesn't start and stop abruptly:
-    // opening starts fast and slows down as it settles; closing starts
-    // slowly and speeds up as it disappears.
-    float progress = opening ? 1 - std::pow(1 - time, 3.0f) : time * time;
+// --- The popup's real look ---
+//
+// Windows draws the real popup's blur, and exactly how it comes out isn't
+// something we can work out. So the animation uses pictures of the real thing
+// where it can: when closing, one taken at that moment; when opening, the one
+// remembered from the last time, if nothing has changed since (the same place,
+// contents and colours, and the same things behind it). Otherwise we draw our
+// own close likeness.
 
-    RECT rect = opening ? BlendRects(g_popup.iconRect, g_popup.fullRect, progress)
-                        : BlendRects(g_popup.fullRect, g_popup.iconRect, progress);
-    g_popup.contentOpacity = opening ? progress : 1 - progress;
-    SetWindowPos(window, nullptr, rect.left, rect.top,
-                 std::max(1L, rect.right - rect.left), std::max(1L, rect.bottom - rect.top),
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-    InvalidateRect(window, nullptr, FALSE);
+struct RememberedLook {
+    std::wstring path;
+    RECT rect;
+    size_t snapshotHash;
+    COLORREF color;
+    float strength;
+    std::vector<Pixel> backdrop;
+    std::shared_ptr<std::vector<Pixel>> picture;
+};
+std::vector<RememberedLook> g_looks;  // Newest last.
 
-    if (time >= 1) {
-        KillTimer(window, kOpenCloseTimer);
-        if (opening) {
-            g_popup.animation = 0;
-            g_popup.contentOpacity = 1;
-        } else {
-            DestroyWindow(window);
+std::vector<Pixel> CopyScreen(const RECT& area);  // Further down.
+
+// Takes a picture of the popup as it is on screen. Null if another window
+// covers part of it.
+std::shared_ptr<std::vector<Pixel>> TakePopupPicture(HWND window) {
+    RECT rect;
+    GetWindowRect(window, &rect);
+    int width = rect.right - rect.left, height = rect.bottom - rect.top;
+    if (width != g_popup.layoutSize.cx || height != g_popup.layoutSize.cy) {
+        return nullptr;
+    }
+    for (int y = 0; y < 6; y++) {
+        for (int x = 0; x < 6; x++) {
+            POINT point = {rect.left + width * (2 * x + 1) / 12,
+                           rect.top + height * (2 * y + 1) / 12};
+            HWND found = WindowFromPoint(point);
+            if (found != window && !IsChild(window, found)) {
+                return nullptr;
+            }
+        }
+    }
+    auto picture = std::make_shared<std::vector<Pixel>>(CopyScreen(rect));
+    if (picture->empty()) {
+        return nullptr;
+    }
+    for (Pixel& p : *picture) {
+        p.a = 255;
+    }
+    return picture;
+}
+
+// Are these two pictures of what's behind the popup (nearly) the same?
+bool SameBackdrop(const std::vector<Pixel>& a, const std::vector<Pixel>& b) {
+    if (a.empty() || a.size() != b.size()) {
+        return false;
+    }
+    size_t difference = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+        difference += std::abs(a[i].r - b[i].r) + std::abs(a[i].g - b[i].g) +
+                      std::abs(a[i].b - b[i].b);
+    }
+    return difference < a.size() * 6;  // Two shades out of 256 per colour.
+}
+
+// Finds the remembered picture for the popup about to open, if it still fits.
+void FindRememberedLook() {
+    g_popup.look.reset();
+    for (const RememberedLook& look : g_looks) {
+        if (look.path == g_popup.folderPath && EqualRect(&look.rect, &g_popup.fullRect) &&
+            look.snapshotHash == g_popup.snapshotHash && look.color == g_popup.stageColor &&
+            look.strength == g_popup.stageStrength &&
+            SameBackdrop(look.backdrop, g_popup.backdrop)) {
+            g_popup.look = look.picture;
         }
     }
 }
 
-void StartOpenClose(HWND window, int animation) {
+// Once the popup is open, remembers how it looks for the next time, unless
+// something is highlighted, open or scrolled just now.
+void RememberLook(HWND window) {
+    if (!g_popup.glass || g_popup.backdrop.empty() || g_popup.look || g_popup.hovered >= 0 ||
+        g_popup.titleHovered || g_popup.gearHovered || g_popup.openHovered ||
+        g_popup.scrollHovered || g_popup.renameBox || g_popup.menuOpen || g_popup.reordering ||
+        g_popup.scroll != 0 || IsSettingsPanelOpen()) {
+        return;
+    }
+    auto picture = TakePopupPicture(window);
+    if (!picture) {
+        return;
+    }
+    for (size_t i = 0; i < g_looks.size(); i++) {
+        if (g_looks[i].path == g_popup.folderPath) {
+            g_looks.erase(g_looks.begin() + i);
+            break;
+        }
+    }
+    if (g_looks.size() >= 8) {
+        g_looks.erase(g_looks.begin());  // They take a few megabytes each.
+    }
+    g_looks.push_back({g_popup.folderPath, g_popup.fullRect, g_popup.snapshotHash,
+                       g_popup.stageColor, g_popup.stageStrength, g_popup.backdrop, picture});
+}
+
+void SetCloaked(HWND window, bool cloaked) {
+    BOOL value = cloaked;
+    DwmSetWindowAttribute(window, 13, &value, sizeof(value));  // DWMWA_CLOAK.
+}
+
+void CloseStage(StageState& a) {
+    if (a.stage) {
+        DestroyWindow(a.stage);
+        a.stage = nullptr;
+    }
+    if (a.stageDc) {
+        SelectObject(a.stageDc, a.stageOldBitmap);
+        DeleteDC(a.stageDc);
+        a.stageDc = nullptr;
+    }
+    if (a.stageBitmap) {
+        DeleteObject(a.stageBitmap);
+        a.stageBitmap = nullptr;
+    }
+    a.stagePixels = nullptr;
+    a.stageFadeStart = 0;
+    a.stageBackdrop.clear();
+}
+
+// Part of a picture, in its pixels.
+struct SourceArea {
+    float left, top, width, height;
+};
+
+// Layers a picture (or `part` of it) over part of another, stretched to `width` x `height` and
+// faded to `opacity`. This runs for every pixel of every frame, so it's
+// written for speed: first the two source rows nearest a target row are mixed
+// into one, then each target pixel mixes two neighbours from that.
+void BlendScaled(Pixel* target, int stride, int width, int height,
+                 const std::vector<Pixel>& source, int sourceWidth, int sourceHeight,
+                 float opacity, const SourceArea* part = nullptr) {
+    SourceArea area = {0, 0, (float)sourceWidth, (float)sourceHeight};
+    if (part) {
+        area = *part;
+    }
+    int strength = (int)std::lround(std::clamp(opacity, 0.0f, 1.0f) * 256);
+    if (strength == 0 || width <= 0 || height <= 0 || sourceWidth <= 0 || sourceHeight <= 0) {
+        return;
+    }
+    auto locate = [](int i, float start, float span, int from, int to, int* amount) {
+        float position =
+            std::clamp(start + (i + 0.5f) * span / to - 0.5f, 0.0f, (float)(from - 1));
+        int first = (int)position;
+        *amount = (int)((position - first) * 256);
+        return first;
+    };
+    std::vector<int> firsts(width), amounts(width);
+    for (int x = 0; x < width; x++) {
+        firsts[x] = locate(x, area.left, area.width, sourceWidth, width, &amounts[x]);
+    }
+
+    std::vector<Pixel> row(sourceWidth + 1);  // One extra, as a neighbour for the last.
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i fade = _mm_set1_epi16((short)strength);
+    const __m128i full = _mm_set1_epi16(256);
+    for (int y = 0; y < height; y++) {
+        int fy = 0;
+        int y0 = locate(y, area.top, area.height, sourceHeight, height, &fy);
+        int y1 = std::min(y0 + 1, sourceHeight - 1);
+        const BYTE* upper = (const BYTE*)&source[(size_t)y0 * sourceWidth];
+        const BYTE* lower = (const BYTE*)&source[(size_t)y1 * sourceWidth];
+        BYTE* mixed = (BYTE*)row.data();
+        for (int i = 0; i < sourceWidth * 4; i++) {
+            mixed[i] = (BYTE)((upper[i] * (256 - fy) + lower[i] * fy) >> 8);
+        }
+        row[sourceWidth] = row[sourceWidth - 1];
+
+        Pixel* out = target + (size_t)y * stride;
+        for (int x = 0; x < width; x++) {
+            // Two neighbouring pixels, as eight 16-bit numbers.
+            __m128i pair =
+                _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*)&row[firsts[x]]), zero);
+            short fx = (short)amounts[x], gx = (short)(256 - fx);
+            pair = _mm_mullo_epi16(pair, _mm_set_epi16(fx, fx, fx, fx, gx, gx, gx, gx));
+            __m128i color = _mm_srli_epi16(_mm_add_epi16(pair, _mm_srli_si128(pair, 8)), 8);
+            color = _mm_srli_epi16(_mm_mullo_epi16(color, fade), 8);
+            int alpha = _mm_extract_epi16(color, 3);
+            if (!alpha) {
+                continue;
+            }
+            // What's there already shows through by (1 - alpha).
+            __m128i keep = _mm_sub_epi16(full, _mm_set1_epi16((short)(alpha + (alpha >> 7))));
+            __m128i old = _mm_unpacklo_epi8(_mm_cvtsi32_si128(*(const int*)&out[x]), zero);
+            old = _mm_srli_epi16(_mm_mullo_epi16(old, keep), 8);
+            color = _mm_add_epi16(color, old);
+            *(int*)&out[x] = _mm_cvtsi128_si32(_mm_packus_epi16(color, zero));
+        }
+    }
+}
+
+// Rounds off a picture's corners, with soft edges.
+void RoundCorners(Pixel* target, int stride, int width, int height, float radius) {
+    int size = std::min({(int)std::ceil(radius), width / 2, height / 2});
+    for (int y = 0; y < size; y++) {
+        for (int x = 0; x < size; x++) {
+            float distance = std::hypot(radius - x - 0.5f, radius - y - 0.5f);
+            int covered = (int)(std::clamp(radius - distance + 0.5f, 0.0f, 1.0f) * 256);
+            if (covered == 256) {
+                continue;
+            }
+            for (int px : {x, width - 1 - x}) {
+                for (int py : {y, height - 1 - y}) {
+                    Pixel& p = target[(size_t)py * stride + px];
+                    p = {(BYTE)(p.b * covered >> 8), (BYTE)(p.g * covered >> 8),
+                         (BYTE)(p.r * covered >> 8), (BYTE)(p.a * covered >> 8)};
+                }
+            }
+        }
+    }
+}
+
+// Draws a thin grey outline just inside a rectangle with rounded corners. As
+// with Windows' own, what's behind the popup shows through it a little:
+// `strength` is how solid it is. `opacity` fades it in.
+void DrawOutline(Pixel* target, int stride, int width, int height, float radius, int thickness,
+                 int shade, float strength, float opacity) {
+    int corner = std::max((int)std::ceil(radius), thickness + 1);
+    for (int y = 0; y < height; y++) {
+        bool nearTopOrBottom = y < corner || y >= height - corner;
+        for (int x = 0; x < width; x++) {
+            if (!nearTopOrBottom && x == corner && width > 2 * corner) {
+                x = width - corner;  // Nothing to draw in the middle.
+            }
+            // How far inside the edge this pixel is. Near a corner, that's
+            // measured from the corner's circle.
+            float fromSide = std::min(x + 0.5f, width - x - 0.5f);
+            float fromTop = std::min(y + 0.5f, height - y - 0.5f);
+            float inside = std::min(fromSide, fromTop);
+            if (fromSide < radius && fromTop < radius) {
+                inside = radius - std::hypot(radius - fromSide, radius - fromTop);
+            }
+            float covered = std::clamp(inside + 0.5f, 0.0f, 1.0f) *
+                            std::clamp(thickness - inside + 0.5f, 0.0f, 1.0f);
+            int replaced = (int)(covered * opacity * 255);
+            if (replaced <= 0) {
+                continue;
+            }
+            Pixel& p = target[(size_t)y * stride + x];
+            int alpha = (int)(replaced * strength), keep = 255 - replaced;
+            int color = shade * alpha / 255;
+            p = {(BYTE)(color + p.b * keep / 255), (BYTE)(color + p.g * keep / 255),
+                 (BYTE)(color + p.r * keep / 255), (BYTE)(alpha + p.a * keep / 255)};
+        }
+    }
+}
+
+// Averages each cell with its neighbours, a few times over, which comes out
+// as a smooth blur.
+void BlurCells(std::vector<Pixel>& cells, int width, int height, int radius) {
+    std::vector<Pixel> line(std::max(width, height));
+    auto blurLine = [&](Pixel* first, int step, int count) {
+        for (int i = 0; i < count; i++) {
+            int b = 0, g = 0, r = 0;
+            for (int n = i - radius; n <= i + radius; n++) {
+                const Pixel& p = first[(size_t)std::clamp(n, 0, count - 1) * step];
+                b += p.b;
+                g += p.g;
+                r += p.r;
+            }
+            int size = 2 * radius + 1;
+            line[i] = {(BYTE)((b + radius) / size), (BYTE)((g + radius) / size),
+                       (BYTE)((r + radius) / size), 255};
+        }
+        for (int i = 0; i < count; i++) {
+            first[(size_t)i * step] = line[i];
+        }
+    };
+    for (int pass = 0; pass < 3; pass++) {
+        for (int y = 0; y < height; y++) {
+            blurLine(&cells[(size_t)y * width], 1, width);
+        }
+        for (int x = 0; x < width; x++) {
+            blurLine(&cells[x], width, height);
+        }
+    }
+}
+
+// Shrinks a picture to one pixel per `cell` x `cell` square.
+std::vector<Pixel> ShrinkToCells(const Pixel* pixels, int width, int cell, int columns,
+                                 int rows) {
+    std::vector<Pixel> cells((size_t)columns * rows);
+    std::vector<unsigned> sums((size_t)columns * 3);
+    for (int row = 0; row < rows; row++) {
+        std::fill(sums.begin(), sums.end(), 0u);
+        for (int y = row * cell; y < (row + 1) * cell; y++) {
+            const Pixel* p = pixels + (size_t)y * width;
+            for (int column = 0; column < columns; column++) {
+                unsigned b = 0, g = 0, r = 0;
+                for (int i = 0; i < cell; i++, p++) {
+                    b += p->b;
+                    g += p->g;
+                    r += p->r;
+                }
+                sums[column * 3] += b;
+                sums[column * 3 + 1] += g;
+                sums[column * 3 + 2] += r;
+            }
+        }
+        unsigned area = (unsigned)(cell * cell);
+        for (int column = 0; column < columns; column++) {
+            cells[(size_t)row * columns + column] = {(BYTE)(sums[column * 3] / area),
+                                                     (BYTE)(sums[column * 3 + 1] / area),
+                                                     (BYTE)(sums[column * 3 + 2] / area), 255};
+        }
+    }
+    return cells;
+}
+
+extern std::vector<std::unique_ptr<StageState>> g_closingStages;  // Further down.
+
+// Copies part of the screen. Empty if it fails.
+std::vector<Pixel> CopyScreen(const RECT& area) {
+    std::vector<Pixel> pixels;
+    int width = area.right - area.left, height = area.bottom - area.top;
+    if (width <= 0 || height <= 0) {
+        return pixels;
+    }
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) {
+        return pixels;
+    }
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+    if (BitBlt(dc, 0, 0, width, height, screen, area.left, area.top, SRCCOPY)) {
+        GdiFlush();
+        const Pixel* first = (const Pixel*)bits;
+        pixels.assign(first, first + (size_t)width * height);
+    }
+    SelectObject(dc, oldBitmap);
+    DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
+    DeleteObject(bitmap);
+    return pixels;
+}
+
+// Remembers how the icon's label and highlight look, so they can fade instead
+// of vanishing. The picture includes the wallpaper, so fading it out shows
+// exactly what's left when the icon is hidden. The icon itself is painted
+// over (row by row, from what's on either side of it), as it's animated
+// separately.
+void CaptureLabel() {
+    g_popup.labelPixels.clear();
+    g_popup.labelOpacity = 0;
+    if (!g_settings.hideOpenIcon) {
+        return;
+    }
+    RECT area;
+    UnionRect(&area, &g_popup.itemRect, &g_popup.iconRect);
+    InflateRect(&area, Px(3), Px(3));
+    IntersectRect(&area, &area, &g_popup.workArea);
+    std::vector<Pixel> pixels = CopyScreen(area);
+    if (pixels.empty()) {
+        return;
+    }
+    for (const auto& closing : g_closingStages) {
+        RECT overlap;
+        if (IntersectRect(&overlap, &area, &closing->currentRect)) {
+            return;  // Another popup, still closing, is in the picture.
+        }
+    }
+    for (Pixel& p : pixels) {
+        p.a = 255;
+    }
+
+    int width = area.right - area.left, height = area.bottom - area.top;
+    int left = (int)(g_popup.iconRect.left - area.left) - 1;
+    int right = (int)(g_popup.iconRect.right - area.left);
+    int top = std::max(0, (int)(g_popup.iconRect.top - area.top));
+    int bottom = std::min(height, (int)(g_popup.iconRect.bottom - area.top));
+    if (left < 0 || right >= width) {
+        return;  // Partly off the screen.
+    }
+    for (int y = top; y < bottom; y++) {
+        Pixel* row = &pixels[(size_t)y * width];
+        Pixel from = row[left], to = row[right];
+        for (int x = left + 1; x < right; x++) {
+            float amount = (float)(x - left) / (right - left);
+            auto mix = [&](BYTE a, BYTE b) { return (BYTE)(a + (b - a) * amount); };
+            row[x] = {mix(from.b, to.b), mix(from.g, to.g), mix(from.r, to.r), 255};
+        }
+    }
+    g_popup.labelPixels.swap(pixels);
+    g_popup.labelRect = area;
+    g_popup.labelOpacity = 1;
+}
+
+// Puts the label and highlight underneath what's been drawn on the stage.
+void DrawLabelUnder(StageState& a, int stride, int stageHeight) {
+    int strength = (int)std::lround(std::clamp(a.labelOpacity, 0.0f, 1.0f) * 255);
+    if (a.labelPixels.empty() || strength == 0) {
+        return;
+    }
+    const RECT& area = a.labelRect;
+    int width = area.right - area.left, height = area.bottom - area.top;
+    int left = area.left - a.stageRect.left, top = area.top - a.stageRect.top;
+    if (left < 0 || top < 0 || left + width > stride || top + height > stageHeight) {
+        return;
+    }
+    for (int y = 0; y < height; y++) {
+        const Pixel* in = &a.labelPixels[(size_t)y * width];
+        Pixel* out = a.stagePixels + (size_t)(y + top) * stride + left;
+        for (int x = 0; x < width; x++) {
+            int show = (255 - out[x].a) * strength / 255;
+            out[x] = {(BYTE)std::min(255, out[x].b + in[x].b * show / 255),
+                      (BYTE)std::min(255, out[x].g + in[x].g * show / 255),
+                      (BYTE)std::min(255, out[x].r + in[x].r * show / 255),
+                      (BYTE)(out[x].a + show)};
+        }
+    }
+}
+
+// Takes the blurred picture of what's behind the popup. Called before it's
+// shown; the same picture is used when it closes.
+void CaptureBackdrop() {
+    g_popup.backdrop.clear();
+    if (!g_popup.glass) {
+        return;
+    }
+    int cell = std::max(4, Px(8));
+    RECT area;
+    UnionRect(&area, &g_popup.iconRect, &g_popup.fullRect);
+    InflateRect(&area, Px(96), Px(96));
+    IntersectRect(&area, &area, &g_popup.workArea);
+    int columns = (int)(area.right - area.left) / cell;
+    int rows = (int)(area.bottom - area.top) / cell;
+    if (columns < 1 || rows < 1) {
+        return;
+    }
+    int width = columns * cell, height = rows * cell;
+
+    std::vector<Pixel> cells;
+    {
+        RECT covered = {area.left, area.top, area.left + width, area.top + height};
+        std::vector<Pixel> pixels = CopyScreen(covered);
+        if (pixels.empty()) {
+            return;
+        }
+        cells = ShrinkToCells(pixels.data(), width, cell, columns, rows);
+    }
+
+    // If another popup is still closing, it's in the picture. Fill in its
+    // place from its own picture of what's behind it.
+    for (const auto& closing : g_closingStages) {
+        if (closing->backdrop.empty()) {
+            continue;
+        }
+        RECT place = closing->fullRect;
+        InflateRect(&place, Px(24), Px(24));  // With its shadow.
+        IntersectRect(&place, &place, &closing->backdropRect);
+        for (int y = 0; y < rows; y++) {
+            for (int x = 0; x < columns; x++) {
+                POINT point = {area.left + x * cell + cell / 2, area.top + y * cell + cell / 2};
+                if (PtInRect(&place, point)) {
+                    int fromX = (int)(point.x - closing->backdropRect.left) / closing->backdropCell;
+                    int fromY = (int)(point.y - closing->backdropRect.top) / closing->backdropCell;
+                    cells[(size_t)y * columns + x] =
+                        closing->backdrop[(size_t)fromY * closing->backdropWidth + fromX];
+                }
+            }
+        }
+    }
+
+    // The group's own icon is about to be hidden, so it shouldn't be in the
+    // picture. Fill its spot in from what's to the left and right of it.
+    if (g_settings.hideOpenIcon) {
+        const RECT& item = g_popup.itemRect;
+        int left = (int)std::floor((float)(item.left - area.left) / cell) - 1;
+        int right = (int)std::ceil((float)(item.right - area.left) / cell) + 1;
+        int top = std::max(0, (int)std::floor((float)(item.top - area.top) / cell) - 1);
+        int bottom = std::min(rows, (int)std::ceil((float)(item.bottom - area.top) / cell) + 1);
+        for (int y = top; y < bottom && (left >= 0 || right < columns); y++) {
+            Pixel* row = &cells[(size_t)y * columns];
+            Pixel from = row[left >= 0 ? left : right], to = row[right < columns ? right : left];
+            for (int x = std::max(0, left); x < std::min(columns, right); x++) {
+                float amount = (float)(x - left) / (right - left);
+                auto mix = [&](BYTE a, BYTE b) { return (BYTE)(a + (b - a) * amount); };
+                row[x] = {mix(from.b, to.b), mix(from.g, to.g), mix(from.r, to.r), 255};
+            }
+        }
+    }
+
+    BlurCells(cells, columns, rows, 3);
+    g_popup.backdrop.swap(cells);
+    g_popup.backdropCell = cell;
+    g_popup.backdropWidth = columns;
+    g_popup.backdropHeight = rows;
+    g_popup.backdropRect = {area.left, area.top, area.left + width, area.top + height};
+}
+
+// Fills a rectangle with the blurred picture, with `color` laid over it at
+// `colorStrength`, all at `opacity`. (Written for speed, like BlendScaled.)
+void FillWithBackdrop(Pixel* target, int stride, int width, int height, const Pixel* backdrop,
+                      COLORREF color, float colorStrength, float dim, float opacity) {
+    int blurAmount = (int)std::lround((1 - colorStrength) * dim * opacity * 256);
+    float colorAmount = colorStrength * opacity;
+    int b = (int)(GetBValue(color) * colorAmount * 256);
+    int g = (int)(GetGValue(color) * colorAmount * 256);
+    int r = (int)(GetRValue(color) * colorAmount * 256);
+    BYTE alpha = (BYTE)std::lround(opacity * 255);
+    for (int y = 0; y < height; y++) {
+        Pixel* out = target + (size_t)y * stride;
+        const Pixel* in = backdrop + (size_t)y * stride;
+        for (int x = 0; x < width; x++) {
+            out[x] = {(BYTE)((in[x].b * blurAmount + b) >> 8),
+                      (BYTE)((in[x].g * blurAmount + g) >> 8),
+                      (BYTE)((in[x].r * blurAmount + r) >> 8), alpha};
+        }
+    }
+}
+
+// Shows the drawn frame, at an overall opacity (0 to 255).
+void ShowStageFrame(StageState& a, BYTE opacity) {
+    const RECT& area = a.stageRect;
+    POINT source = {0, 0}, position = {area.left, area.top};
+    SIZE size = {area.right - area.left, area.bottom - area.top};
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
+    UpdateLayeredWindow(a.stage, nullptr, &position, &size, a.stageDc, &source, 0,
+                        &blend, ULW_ALPHA);
+}
+
+// Creates the stage, covering the icon, its label and the popup. Not shown yet.
+bool OpenStage() {
+    CloseStage(g_popup);
+    UnionRect(&g_popup.stageRect, &g_popup.iconRect, &g_popup.fullRect);
+    if (!g_popup.labelPixels.empty()) {
+        UnionRect(&g_popup.stageRect, &g_popup.stageRect, &g_popup.labelRect);
+    }
+    const RECT& area = g_popup.stageRect;
+    int width = area.right - area.left, height = area.bottom - area.top;
+
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    g_popup.stageBitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    g_popup.stageDc = CreateCompatibleDC(nullptr);
+    if (!g_popup.stageBitmap || !bits || !g_popup.stageDc) {
+        CloseStage(g_popup);
+        return false;
+    }
+    g_popup.stageOldBitmap = SelectObject(g_popup.stageDc, g_popup.stageBitmap);
+    g_popup.stagePixels = (Pixel*)bits;
+
+    g_popup.stagePath = g_popup.folderPath;
+    g_popup.stageColor =
+        g_popup.glass ? TintedBackground(g_popup.dark ? RGB(32, 32, 32) : RGB(243, 243, 243))
+                      : GetPopupColors().background;
+    g_popup.stageStrength = g_popup.glass ? g_settings.popupOpacity / 100.0f : 1.0f;
+    g_popup.stageRadius = (float)Px(8);
+    UINT outlineWidth = 0;  // 37 = DWMWA_VISIBLE_FRAME_BORDER_THICKNESS.
+    DwmGetWindowAttribute(g_popupWindow, 37, &outlineWidth, sizeof(outlineWidth));
+    g_popup.outlineWidth = std::clamp((int)outlineWidth, 1, std::max(1, Px(2)));
+    g_popup.outlineShade = 117;  // #757575.
+    g_popup.outlineStrength = g_popup.dark ? 0.64f : 0.4f;
+
+    // A plain built-in window class will do, as it only shows a picture.
+    // SS_NOTIFY makes it catch clicks, so they don't reach the desktop.
+    g_popup.stage = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"Static", L"",
+        WS_POPUP | SS_NOTIFY, area.left, area.top, width, height, nullptr, nullptr, g_module,
+        nullptr);
+    if (!g_popup.stage) {
+        Wh_Log(L"Couldn't create the animation window (error %u)", (unsigned)GetLastError());
+        CloseStage(g_popup);
+        return false;
+    }
+
+    // Enlarge the blurred picture to the stage's size once, so each frame only
+    // has to copy from it.
+    if (!g_popup.backdrop.empty()) {
+        float cell = (float)g_popup.backdropCell;
+        SourceArea part = {(area.left - g_popup.backdropRect.left) / cell,
+                           (area.top - g_popup.backdropRect.top) / cell, width / cell,
+                           height / cell};
+        g_popup.stageBackdrop.assign((size_t)width * height, Pixel{0, 0, 0, 0});
+        BlendScaled(g_popup.stageBackdrop.data(), width, width, height, g_popup.backdrop,
+                    g_popup.backdropWidth, g_popup.backdropHeight, 1, &part);
+    }
+    return true;
+}
+
+// Draws one frame: the popup's background, its contents and the group's icon,
+// all at its currentRect, and shows it on the stage.
+void DrawStage(StageState& a) {
+    if (!a.stage || !a.snapshot) {
+        return;
+    }
+    const RECT& area = a.stageRect;
+    const RECT& rect = a.currentRect;
+    int stride = area.right - area.left, stageHeight = area.bottom - area.top;
+    int left = std::clamp((int)(rect.left - area.left), 0, stride - 1);
+    int top = std::clamp((int)(rect.top - area.top), 0, stageHeight - 1);
+    int width = std::clamp((int)(rect.right - rect.left), 1, stride - left);
+    int height = std::clamp((int)(rect.bottom - rect.top), 1, stageHeight - top);
+    // How much of the popup shows rather than the icon. Only the first couple of
+    // frames blend from one to the other: from then on, the popup looks just
+    // as it does when it's open, and only its size and place change.
+    float shown = std::clamp(a.visibility / 0.35f, 0.0f, 1.0f);
+
+    GdiFlush();  // Windows is done with the previous frame.
+    memset(a.stagePixels, 0, (size_t)stride * stageHeight * sizeof(Pixel));
+    Pixel* target = a.stagePixels + (size_t)top * stride + left;
+
+    // The background: the same colour and strength as the real popup's.
+    COLORREF color = a.stageColor;
+    float strength = a.stageStrength;
+    if (a.look) {
+        BlendScaled(target, stride, width, height, *a.look, a.snapshot->Width(),
+                    a.snapshot->Height(), shown);
+    } else if (!a.stageBackdrop.empty()) {
+        // (Windows' blur comes out a bit darker than what's behind it, so ours
+        // is darkened too.)
+        FillWithBackdrop(target, stride, width, height,
+                         a.stageBackdrop.data() + (size_t)top * stride + left, color,
+                         strength, 0.72f, shown);
+    } else {
+        int alpha = (int)std::lround(strength * shown * 255);
+        Pixel back = {(BYTE)(GetBValue(color) * alpha / 255),
+                      (BYTE)(GetGValue(color) * alpha / 255),
+                      (BYTE)(GetRValue(color) * alpha / 255), (BYTE)alpha};
+        for (int y = 0; y < height; y++) {
+            std::fill_n(target + (size_t)y * stride, width, back);
+        }
+    }
+
+    if (!a.look) {
+        BlendScaled(target, stride, width, height, a.snapshot->Pixels(), a.snapshot->Width(),
+                    a.snapshot->Height(), shown);
+    }
+    float iconSide = (float)(a.iconRect.right - a.iconRect.left);
+    float radius = iconSide * 0.2f + (a.stageRadius - iconSide * 0.2f) * shown;
+    RoundCorners(target, stride, width, height, radius);
+    DrawOutline(target, stride, width, height, radius, a.outlineWidth, a.outlineShade,
+                a.outlineStrength, shown);
+
+    // The group's icon, as big as fits, in the middle.
+    int size = std::min(width, height);
+    const IconImage& icon =
+        a.morphIcon.size == size ? a.morphIcon : a.morphIconBig;
+    BlendScaled(target + (size_t)((height - size) / 2) * stride + (width - size) / 2, stride,
+                size, size, icon.pixels, icon.size, icon.size, 1 - shown);
+
+    DrawLabelUnder(a, stride, stageHeight);
+    ShowStageFrame(a, 255);
+}
+
+// The animation is done: the stage fades out over what's really there, letting
+// clicks through.
+void StartStageFade(StageState& a) {
+    SetWindowLongPtrW(a.stage, GWL_EXSTYLE,
+                      GetWindowLongPtrW(a.stage, GWL_EXSTYLE) | WS_EX_TRANSPARENT);
+    a.stageFadeStart = PreciseMilliseconds();
+}
+
+// Takes one step of an animation. Returns true once it's completely finished.
+bool StepStage(StageState& a) {
+    if (a.stageFadeStart) {
+        double time = (PreciseMilliseconds() - a.stageFadeStart) / kStageFadeMilliseconds;
+        if (time >= 1) {
+            return true;
+        }
+        ShowStageFrame(a, (BYTE)std::lround(std::clamp(1 - time, 0.0, 1.0) * 255));
+        return false;
+    }
+
+    bool opening = a.animation == 1;
+    int duration = OpenCloseMilliseconds(opening);
+    float time = std::clamp((float)((PreciseMilliseconds() - a.animationStart) / duration),
+                            0.0f, 1.0f);
+
+    // "Easing" curves, so the motion doesn't start and stop abruptly:
+    // opening starts fast and slows down as it settles; closing speeds up,
+    // then slows down as it lands on the icon.
+    float progress = opening ? 1 - std::pow(1 - time, 3.0f) : time * time * (3 - 2 * time);
+
+    a.currentRect =
+        opening ? BlendRects(a.iconRect, a.fullRect, progress)
+                : BlendRects(a.closeFromRect, a.iconRect, progress);
+    a.visibility = opening ? progress : a.closeFrom * (1 - progress);
+
+    // The label and highlight fade out over most of the opening. When closing
+    // they come back towards the end, as the popup arrives.
+    auto smooth = [](float t) {
+        t = std::clamp(t, 0.0f, 1.0f);
+        return t * t * (3 - 2 * t);
+    };
+    a.labelOpacity =
+        opening ? 1 - smooth(time / 0.85f)
+                : a.labelFrom + (1 - a.labelFrom) * smooth((time - 0.35f) / 0.65f);
+    DrawStage(a);
+
+    if (time < 1) {
+        return false;
+    }
+    if (opening) {
+        a.animation = 0;
+        a.visibility = 1;
+        a.snapshot.reset();
+        // The real popup appears behind the stage, which then fades out, so
+        // any small difference between the two is never seen as a jump. Clicks
+        // go straight through to the popup meanwhile.
+        if (HWND window = g_popupWindow) {
+            SetCloaked(window, false);
+        }
+    } else {
+        // The last frame looks like the icon. Put the real one back under it
+        // before it goes, so there's no blink in between. The stage then
+        // fades out over it too, as the real one may have a different
+        // highlight by now.
+        RestoreOpenIcon(a.hiddenIconId);
+        if (a.labelPixels.empty()) {
+            return true;
+        }
+    }
+    StartStageFade(a);
+    return false;
+}
+
+// Groups that are still closing while another one opens.
+std::vector<std::unique_ptr<StageState>> g_closingStages;
+
+// All animations move together, once per frame of the screen. The steps are
+// driven by a message the desktop window sends itself (g_msgAnimate, handled
+// in DefViewSubclassProc), as the desktop is there however many popups come
+// and go. Only one such message is ever waiting.
+bool g_frameQueued = false;
+bool g_rememberLook = false;  // Take a picture of the popup at the next frame.
+
+bool IsPopupAnimating() {
+    return g_popupWindow && (g_popup.animation || g_popup.stageFadeStart);
+}
+
+void QueueFrame() {
+    if (!g_frameQueued &&
+        (IsPopupAnimating() || !g_closingStages.empty() || g_rememberLook)) {
+        g_frameQueued = PostMessageW(g_desktopDefView, g_msgAnimate, 0, 0);
+    }
+}
+
+void AnimateFrame() {
+    g_frameQueued = false;
+    if (!IsPopupAnimating() && g_closingStages.empty() && !g_rememberLook) {
+        return;
+    }
+    if (FAILED(DwmFlush())) {  // Waits for the screen's next frame.
+        Sleep(10);
+    }
+    if (g_rememberLook && g_closingStages.empty()) {
+        g_rememberLook = false;
+        if (g_popupWindow && !IsPopupAnimating()) {
+            RememberLook(g_popupWindow);
+        }
+    }
+    for (size_t i = 0; i < g_closingStages.size();) {
+        if (StepStage(*g_closingStages[i])) {
+            CloseStage(*g_closingStages[i]);
+            g_closingStages.erase(g_closingStages.begin() + i);
+        } else {
+            i++;
+        }
+    }
+    if (IsPopupAnimating() && StepStage(g_popup)) {
+        if (g_popup.animation == 2) {
+            DestroyWindow(g_popupWindow);  // Closed. (This closes the stage too.)
+        } else {
+            CloseStage(g_popup);
+            g_rememberLook = true;  // Only the real popup is on screen now.
+        }
+    }
+    QueueFrame();
+}
+
+// Ends the closing animations straight away: the one for `path`, or all of
+// them if it's nullptr. Returns whether there were any.
+bool FinishClosingStages(const std::wstring* path) {
+    bool any = false;
+    for (size_t i = 0; i < g_closingStages.size();) {
+        StageState& stage = *g_closingStages[i];
+        if (path && stage.stagePath != *path) {
+            i++;
+            continue;
+        }
+        RestoreOpenIcon(stage.hiddenIconId);
+        CloseStage(stage);
+        g_closingStages.erase(g_closingStages.begin() + i);
+        any = true;
+    }
+    return any;
+}
+
+void StartOpenClose(int animation) {
     g_popup.animation = animation;
-    g_popup.animationStart = GetTickCount64();
-    SetTimer(window, kOpenCloseTimer, 15, nullptr);
-    StepOpenClose(window);
+    g_popup.stageFadeStart = 0;
+    g_popup.closeFrom = g_popup.visibility;
+    g_popup.closeFromRect = g_popup.currentRect;
+    g_popup.labelFrom = g_popup.labelOpacity;
+    g_popup.animationStart = PreciseMilliseconds();
+    StepStage(g_popup);
+    QueueFrame();
 }
 
 // Closes the popup by shrinking it back into the group's icon (or straight
@@ -6427,12 +7523,49 @@ void ClosePopupAnimated(HWND window) {
         DestroyWindow(window);
         return;
     }
-    // If it's still opening, carry on from wherever it's got to.
-    RECT current;
-    GetWindowRect(window, &current);
-    g_popup.fullRect = current;
-    g_popup.hovered = -1;
-    StartOpenClose(window, 2);
+    // If it's still opening, carry on from wherever it's got to. Otherwise
+    // set up the stage, and have it take the popup's place.
+    if (!g_popup.animation) {
+        auto picture = g_popup.glass ? TakePopupPicture(window) : nullptr;
+        GetWindowRect(window, &g_popup.fullRect);
+        g_popup.currentRect = g_popup.fullRect;
+        g_popup.visibility = 1;
+        g_popup.hovered = -1;
+        g_popup.titleHovered = g_popup.gearHovered = g_popup.openHovered = false;
+        g_popup.scrollHovered = false;
+        PrepareAnimation();
+        if (!OpenStage()) {
+            DestroyWindow(window);
+            return;
+        }
+        FindRememberedLook();
+        if (picture) {
+            g_popup.look = picture;
+        }
+        DrawStage(g_popup);
+        ShowWindow(g_popup.stage, SW_SHOWNOACTIVATE);
+        SetCloaked(window, true);
+    }
+    StartOpenClose(2);
+}
+
+// Makes way for another group's popup: this one starts closing (if it wasn't
+// already), and its animation carries on by itself while the window goes.
+// Returns false if it just vanished, with no animation.
+bool ReplacePopup(HWND window) {
+    ClosePopupAnimated(window);
+    if (g_popupWindow != window) {
+        return false;
+    }
+    bool animating = g_popup.animation == 2 && g_popup.stage;
+    if (animating) {
+        StageState& state = g_popup;
+        g_closingStages.push_back(std::make_unique<StageState>(std::move(state)));
+        state = StageState();  // The popup's own is empty now.
+    }
+    DestroyWindow(window);
+    QueueFrame();
+    return animating;
 }
 
 // --- The popup's message handler ---------------------------------------------
@@ -6750,14 +7883,11 @@ LRESULT CALLBACK PopupWindowProc(HWND window, UINT message, WPARAM wParam,
             // so close those first; then the popup itself.
             EndMenu();
             CloseDialogsOwnedBy(window);
+            FinishClosingStages(nullptr);
             DestroyWindow(window);
             return 0;
 
         case WM_TIMER:
-            if (wParam == kOpenCloseTimer) {
-                StepOpenClose(window);
-                return 0;
-            }
             if (wParam == kAnimationTimer) {
                 if (!StepAnimation(window)) {
                     KillTimer(window, kAnimationTimer);  // Everything's in place.
@@ -6836,6 +7966,7 @@ LRESULT CALLBACK PopupWindowProc(HWND window, UINT message, WPARAM wParam,
             if (!list || WindowFromPoint(cursor) != list) {
                 g_hoverIcon = -1;
             }
+            RestoreOpenIcon(g_popup.hiddenIconId);
             FreePopupResources();
             g_popupWindow = nullptr;
             break;
@@ -7864,12 +8995,19 @@ void ToggleSettingsPanel(HWND popup) {
 // Opens the popup for a group (or other folder), beside it on the desktop.
 // `anchor` is the group's icon and `item` is the icon plus its label, both
 // in screen coordinates. `byHover`: opened by hovering, so it doesn't take
-// the focus, and closes when the mouse leaves (see CheckMouseLeft).
+// the focus, and closes when the mouse leaves (see CheckMouseLeft). `index` is
+// the icon's number in the desktop's `list`.
 void ShowGroupPopup(const std::wstring& folderPath, const std::wstring& title,
-                    const RECT& anchor, const RECT& item, bool isGroup, bool byHover) {
+                    const RECT& anchor, const RECT& item, bool isGroup, bool byHover,
+                    HWND list, int index) {
+    bool replacing = false;
     if (HWND existing = g_popupWindow) {
-        DestroyWindow(existing);
+        replacing = !ReplacePopup(existing);
     }
+    if (FinishClosingStages(&folderPath)) {
+        replacing = true;  // This same group was still closing.
+    }
+    double startedAt = PreciseMilliseconds();
     if (!g_windowClassesRegistered) {
         return;
     }
@@ -7924,11 +9062,9 @@ void ShowGroupPopup(const std::wstring& folderPath, const std::wstring& title,
     g_popup.layoutSize = size;
     g_popup.fullRect = ComputePopupRect(size);
     g_popup.animation = 0;
-    g_popup.contentOpacity = 1;
+    g_popup.visibility = 1;
 
-    // With the animation, the window starts out exactly over the group's
-    // icon, and grows from there.
-    RECT start = g_settings.animatePopup ? anchor : g_popup.fullRect;
+    const RECT& start = g_popup.fullRect;
 
     // WS_POPUP: no title bar or border. WS_EX_TOOLWINDOW: no taskbar button.
     HWND window = CreateWindowExW(
@@ -7954,8 +9090,25 @@ void ShowGroupPopup(const std::wstring& folderPath, const std::wstring& title,
     // EnableBlurBehind above). If it can't be turned on, the popup is solid.
     g_popup.glass = g_settings.blurredPopup && !g_popup.highContrast && EnableBlurBehind(window);
 
+    // Get the first frame ready while the window is still "cloaked" (Windows
+    // draws it but doesn't show it). The animation plays on the stage (see
+    // "Opening and closing animation"), which starts out looking like the icon.
+    SetCloaked(window, true);
+    bool animate = false;
     if (g_settings.animatePopup) {
-        g_popup.contentOpacity = 0;  // Fully faded until the first step.
+        PrepareAnimation();
+        if (replacing) {
+            DwmFlush();  // Let the previous popup leave the screen first.
+        }
+        UpdateWindow(list);  // So the click's highlight is in the picture.
+        CaptureLabel();
+        CaptureBackdrop();
+        animate = OpenStage();
+        FindRememberedLook();
+        g_popup.animation = animate ? 1 : 0;
+        g_popup.animationStart = PreciseMilliseconds();
+        g_popup.currentRect = g_popup.iconRect;
+        g_popup.visibility = animate ? 0.0f : 1.0f;
     }
     if (byHover) {
         // Shown on top, but without taking the focus from whatever has it.
@@ -7966,8 +9119,39 @@ void ShowGroupPopup(const std::wstring& folderPath, const std::wstring& title,
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
     }
-    if (g_settings.animatePopup) {
-        StartOpenClose(window, 1);
+    if (g_popupWindow != window) {
+        return;  // It was closed already.
+    }
+    // Popups still closing go behind this one, or their icons would show on top
+    // of it. (Placing them after a window that isn't "always on top" also makes
+    // them stop being that.)
+    for (const auto& closing : g_closingStages) {
+        SetWindowPos(closing->stage, window, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    UpdateWindow(window);
+    if (animate) {
+        DrawStage(g_popup);
+        ShowWindow(g_popup.stage, SW_SHOWNOACTIVATE);
+    }
+    if (g_settings.hideOpenIcon) {
+        g_popup.hiddenIconId = HideOpenIcon(list, index, title);  // Until the popup closes.
+    }
+    g_popup.openedTime = GetTickCount64();  // Getting ready took a moment.
+
+    // Popups still closing had to wait meanwhile. Have them carry on from where
+    // they were, instead of skipping ahead.
+    double waited = PreciseMilliseconds() - startedAt;
+    for (const auto& closing : g_closingStages) {
+        closing->animationStart += waited;
+        if (closing->stageFadeStart) {
+            closing->stageFadeStart += waited;
+        }
+    }
+    if (animate) {
+        StartOpenClose(1);
+    } else {
+        SetCloaked(window, false);
     }
 }
 
@@ -8057,13 +9241,29 @@ bool TryOpenGroup(HWND list, int index, OpenReason reason) {
     SendToList(list, LVM_GETITEMRECT, index, (LPARAM)&iconRect);
     MapWindowPoints(list, nullptr, (POINT*)&iconRect, 2);
 
+    // That area is wider than the picture itself. Narrow it to the picture (a
+    // square in the middle), so the popup grows out of exactly that.
+    int areaWidth = iconRect.right - iconRect.left, areaHeight = iconRect.bottom - iconRect.top;
+    int side = std::min(areaWidth, areaHeight);
+    LRESULT imageList = 0;
+    int imageWidth = 0, imageHeight = 0;
+    if (SendToList(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0, &imageList) && imageList &&
+        ImageList_GetIconSize((HIMAGELIST)imageList, &imageWidth, &imageHeight) &&
+        imageWidth >= side / 2 && imageWidth <= side) {
+        side = imageWidth;
+    }
+    iconRect.left += (areaWidth - side) / 2;
+    iconRect.top += (areaHeight - side) / 2;
+    iconRect.right = iconRect.left + side;
+    iconRect.bottom = iconRect.top + side;
+
     RECT itemRect = {};
     itemRect.left = LVIR_BOUNDS;
     SendToList(list, LVM_GETITEMRECT, index, (LPARAM)&itemRect);
     MapWindowPoints(list, nullptr, (POINT*)&itemRect, 2);
 
     ShowGroupPopup(item.path, item.name, iconRect, itemRect, isGroup,
-                   reason == OpenReason::Hover);
+                   reason == OpenReason::Hover, list, index);
     return true;
 }
 
@@ -8137,7 +9337,12 @@ LRESULT CALLBACK DefViewSubclassProc(HWND window, UINT message, WPARAM wParam,
         delete request;  // See AskDesktopToPlace.
         return 0;
     }
+    if (message == g_msgAnimate && message) {
+        AnimateFrame();
+        return 0;
+    }
     if (message == g_msgStopPlacing && message) {
+        FinishClosingStages(nullptr);
         g_placements.clear();
         KillTimer(window, kPlacementTimer);
         if (HWND list = g_desktopList) {
@@ -8154,6 +9359,24 @@ LRESULT CALLBACK DefViewSubclassProc(HWND window, UINT message, WPARAM wParam,
         NMHDR* header = (NMHDR*)lParam;
         HWND list = g_desktopList;
         if (header && header->hwndFrom == list) {
+            // Leave out the open group's icon (see "Hiding the open group's
+            // icon" in section 3).
+            if (header->code == NM_CUSTOMDRAW && !g_hiddenIcons.empty()) {
+                NMLVCUSTOMDRAW* draw = (NMLVCUSTOMDRAW*)lParam;
+                if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) {
+                    // The list is about to be drawn: ask to hear about each icon.
+                    for (HiddenIcon& icon : g_hiddenIcons) {
+                        FindHiddenIcon(list, icon);  // Updates its number if it changed.
+                    }
+                    LRESULT result = DefSubclassProc(window, message, wParam, lParam);
+                    return (result & CDRF_SKIPDEFAULT) ? result : result | CDRF_NOTIFYITEMDRAW;
+                }
+                if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT &&
+                    IsIconHidden(list, (int)draw->nmcd.dwItemSpec)) {
+                    return CDRF_SKIPDEFAULT;
+                }
+            }
+
             NMITEMACTIVATE* details = (NMITEMACTIVATE*)lParam;
 
             if (header->code == NM_CLICK && g_settings.openWithSingleClick &&
