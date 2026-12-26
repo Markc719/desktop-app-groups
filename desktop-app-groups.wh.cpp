@@ -5172,6 +5172,9 @@ struct : StageState {
     int viewportHeight = 0;       // The height of the area apps scroll in.
     float scroll = 0;             // How far it's scrolled down, in pixels...
     float scrollTarget = 0;       // ...and where it's heading (it glides).
+    double lastScrollStep = 0;    // When it last glided (PreciseMilliseconds).
+    bool scrollTimerOn = false;   // The timers for gliding, and for apps
+    bool slideTimerOn = false;    // sliding into place, are running.
     bool scrollHovered = false;   // The mouse is over the scroll bar.
     bool scrollDragging = false;  // The scroll bar is being dragged...
     int scrollGrab = 0;           // ...held at this far down its thumb.
@@ -5596,6 +5599,8 @@ void FreePopupResources() {
     g_popup.openPressed = false;
     g_popup.scrollHovered = false;
     g_popup.scrollDragging = false;
+    g_popup.scrollTimerOn = false;  // They went with the window.
+    g_popup.slideTimerOn = false;
     g_popup.draggingOut = false;
     g_popup.reordering = false;
     g_popup.dragged = -1;
@@ -6764,8 +6769,13 @@ bool StepAnimation(HWND window) {
     return stillMoving;
 }
 
+// (Only if it isn't running yet: setting a timer again makes it start waiting
+// from the beginning, so doing that over and over would keep it from ever
+// going off.)
 void StartAnimation(HWND window) {
-    SetTimer(window, kAnimationTimer, 15, nullptr);  // Every 15 ms.
+    if (!g_popup.slideTimerOn) {
+        g_popup.slideTimerOn = SetTimer(window, kAnimationTimer, 15, nullptr) != 0;  // 15 ms.
+    }
 }
 
 // --- Gliding while scrolling -------------------------------------------------
@@ -6778,8 +6788,16 @@ void StartAnimation(HWND window) {
 
 constexpr UINT_PTR kScrollTimer = 4;
 
+double PreciseMilliseconds();  // Further down.
+
+// (Only if it isn't running yet, as in StartAnimation. This matters here:
+// touchpads and fast wheels send new movements more often than every 15 ms, so
+// nothing would scroll until they stop.)
 void StartScrolling(HWND window) {
-    SetTimer(window, kScrollTimer, 15, nullptr);
+    if (!g_popup.scrollTimerOn) {
+        g_popup.scrollTimerOn = SetTimer(window, kScrollTimer, 15, nullptr) != 0;
+        g_popup.lastScrollStep = PreciseMilliseconds() - 15;
+    }
 }
 
 // The apps' highlight follows the mouse as the contents move under it.
@@ -6799,6 +6817,12 @@ bool StepScroll(HWND window) {
     GetClientRect(window, &client);
     float maxScroll = (float)MaxScroll();
 
+    // How many 15 ms steps this one makes up for: about 1, or more if drawing a
+    // big group took longer. So it scrolls equally fast either way.
+    double now = PreciseMilliseconds();
+    float steps = (float)std::clamp((now - g_popup.lastScrollStep) / 15, 0.5, 6.0);
+    g_popup.lastScrollStep = now;
+
     bool keepGoing = false;
     if (g_popup.reordering) {
         RECT viewport = ViewportRect(client.right);
@@ -6810,7 +6834,7 @@ bool StepScroll(HWND window) {
             speed = (float)(g_popup.cursor.y - (viewport.bottom - band)) / band;
         }
         speed = std::clamp(speed, -1.5f, 1.5f);
-        g_popup.scrollTarget += speed * Px(14);
+        g_popup.scrollTarget += speed * Px(14) * steps;
         keepGoing = (speed < 0 && g_popup.scrollTarget > 0) ||
                     (speed > 0 && g_popup.scrollTarget < maxScroll);
     }
@@ -6818,7 +6842,8 @@ bool StepScroll(HWND window) {
 
     float distance = g_popup.scrollTarget - g_popup.scroll;
     bool moving = std::fabs(distance) >= 0.5f;
-    g_popup.scroll = moving ? g_popup.scroll + distance * 0.35f : g_popup.scrollTarget;
+    g_popup.scroll = moving ? g_popup.scroll + distance * (1 - std::pow(0.65f, steps))
+                            : g_popup.scrollTarget;
 
     if (g_popup.reordering) {
         // The lifted app is over a different spot now.
@@ -6838,7 +6863,9 @@ bool StepScroll(HWND window) {
 void ScrollBy(HWND window, float amount) {
     g_popup.scrollTarget =
         std::clamp(g_popup.scrollTarget + amount, 0.0f, (float)MaxScroll());
-    StartScrolling(window);
+    if (!g_popup.animation) {
+        StartScrolling(window);  // (Otherwise it starts once the popup is open.)
+    }
 }
 
 // Moves the scroll bar's thumb to follow the mouse while it's dragged.
@@ -7710,6 +7737,9 @@ LRESULT CALLBACK StageWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
     if (message == WM_MOUSEACTIVATE) {
         return MA_NOACTIVATE;
     }
+    if (message == WM_MOUSEWHEEL && g_popup.stage == window && g_popupWindow) {
+        return SendMessageW(g_popupWindow, message, wParam, lParam);
+    }
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
@@ -7915,6 +7945,9 @@ bool StepStage(StageState& a) {
         a.snapshot.reset();
         if (window) {
             SetCloaked(window, false);
+            if (g_popup.scroll != g_popup.scrollTarget) {
+                StartScrolling(window);  // The wheel was turned while it opened.
+            }
         }
     } else {
         // The last frame looks like the icon. Put the real one back under it
@@ -8323,7 +8356,7 @@ LRESULT CALLBACK PopupWindowProc(HWND window, UINT message, WPARAM wParam,
         case WM_MOUSEWHEEL: {
             // One row per notch of the wheel (three in the list view).
             // Touchpads send smaller amounts, for smooth scrolling.
-            if (g_popup.animation || MaxScroll() <= 0) {
+            if (g_popup.animation == 2 || MaxScroll() <= 0) {
                 return 0;
             }
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
@@ -8516,11 +8549,13 @@ LRESULT CALLBACK PopupWindowProc(HWND window, UINT message, WPARAM wParam,
             if (wParam == kAnimationTimer) {
                 if (!StepAnimation(window)) {
                     KillTimer(window, kAnimationTimer);  // Everything's in place.
+                    g_popup.slideTimerOn = false;
                 }
                 InvalidateRect(window, nullptr, FALSE);
             }
             if (wParam == kScrollTimer && !StepScroll(window)) {
                 KillTimer(window, kScrollTimer);
+                g_popup.scrollTimerOn = false;
             }
             if (wParam == kLeaveTimer) {
                 CheckMouseLeft(window);
