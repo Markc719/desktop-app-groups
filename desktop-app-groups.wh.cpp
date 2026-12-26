@@ -16,7 +16,7 @@
 // @description:uk-UA  Об'єднуйте значки робочого столу в папки, як у меню «Пуск», перетягуючи один значок на інший
 // @description:zh-CN  将一个桌面图标拖到另一个上，即可像“开始”菜单那样把它们归入文件夹
 // @description:zh-TW  將一個桌面圖示拖曳到另一個上，即可像「開始」功能表一樣將它們歸入資料夾
-// @version         1.0
+// @version         1.1
 // @author          Markc719
 // @github          https://github.com/Markc719
 // @homepage        https://github.com/Markc719/desktop-app-groups
@@ -51,7 +51,9 @@ can open in the same popup too.
 - **Open a group:** click it, or with the hover option, just rest the mouse
   on it. A popup opens beside it with a blurred background, growing out of
   the group's icon like a Start menu folder. Click an app to launch it.
-  Click elsewhere, press Esc, or click the group again to close it. A popup
+  Click elsewhere, press Esc, or click the group again to close it. You don't
+  have to wait for the animation: clicking the group halfway through plays it
+  backwards from wherever it's got to. A popup
   opened by hovering closes when the mouse moves away, unless you click
   inside it first.
 - **Big groups and folders scroll:** with the mouse wheel or the scroll bar.
@@ -891,9 +893,35 @@ Made for Windows 11.
   $description:zh-TW: "快顯視窗開啟所需的時間。關閉所需時間為其四分之三。"
 - hideOpenIcon: true
   $name: "Hide the icon while its popup is open"
+  $name:de-DE: "Symbol ausblenden, solange das Popup geöffnet ist"
+  $name:es-ES: "Ocultar el icono mientras su ventana está abierta"
+  $name:fr-FR: "Masquer l'icône tant que sa fenêtre est ouverte"
+  $name:it-IT: "Nascondi l'icona mentre il popup è aperto"
+  $name:ja-JP: "ポップアップを開いている間はアイコンを隠す"
+  $name:ko-KR: "팝업이 열려 있는 동안 아이콘 숨기기"
+  $name:nl-NL: "Pictogram verbergen zolang de pop-up open is"
   $name:pl-PL: "Ukryj ikonę, gdy okienko jest otwarte"
+  $name:pt-BR: "Ocultar o ícone enquanto a janela está aberta"
+  $name:ru-RU: "Скрывать значок, пока открыто его окно"
+  $name:tr-TR: "Açılır pencere açıkken simgeyi gizle"
+  $name:uk-UA: "Приховувати значок, поки відкрите його вікно"
+  $name:zh-CN: "弹出窗口打开时隐藏图标"
+  $name:zh-TW: "快顯視窗開啟時隱藏圖示"
   $description: "The group's (or folder's) icon and name disappear from the desktop when its popup opens, and come back when it closes."
+  $description:de-DE: "Symbol und Name der Gruppe (oder des Ordners) verschwinden vom Desktop, wenn das Popup sich öffnet, und kommen zurück, wenn es sich schließt."
+  $description:es-ES: "El icono y el nombre del grupo (o carpeta) desaparecen del escritorio al abrirse su ventana y vuelven al cerrarse."
+  $description:fr-FR: "L'icône et le nom du groupe (ou du dossier) disparaissent du bureau à l'ouverture de sa fenêtre et reviennent à sa fermeture."
+  $description:it-IT: "L'icona e il nome del gruppo (o della cartella) scompaiono dal desktop quando il popup si apre e tornano quando si chiude."
+  $description:ja-JP: "ポップアップが開くとグループ (またはフォルダー) のアイコンと名前がデスクトップから消え、閉じると元に戻ります。"
+  $description:ko-KR: "팝업이 열리면 그룹(또는 폴더)의 아이콘과 이름이 바탕 화면에서 사라졌다가 닫히면 다시 나타납니다."
+  $description:nl-NL: "Het pictogram en de naam van de groep (of map) verdwijnen van het bureaublad als de pop-up opent en komen terug als hij sluit."
   $description:pl-PL: "Ikona i nazwa grupy (lub folderu) znikają z pulpitu po otwarciu okienka i wracają po jego zamknięciu."
+  $description:pt-BR: "O ícone e o nome do grupo (ou pasta) somem da área de trabalho quando a janela abre e voltam quando ela fecha."
+  $description:ru-RU: "Значок и название группы (или папки) исчезают с рабочего стола, когда окно открывается, и возвращаются, когда оно закрывается."
+  $description:tr-TR: "Grubun (veya klasörün) simgesi ve adı, penceresi açılınca masaüstünden kaybolur, kapanınca geri gelir."
+  $description:uk-UA: "Значок і назва групи (або папки) зникають з робочого столу, коли вікно відкривається, і повертаються, коли воно закривається."
+  $description:zh-CN: "弹出窗口打开时，组（或文件夹）的图标和名称会从桌面上消失，关闭后恢复显示。"
+  $description:zh-TW: "快顯視窗開啟時，群組（或資料夾）的圖示和名稱會從桌面上消失，關閉後恢復顯示。"
 - groupDataInFolder: false
   $name: "Keep group data inside the group folders (for syncing)"
   $name:de-DE: "Gruppendaten in den Gruppenordnern speichern (zum Synchronisieren)"
@@ -968,8 +996,11 @@ Made for Windows 11.
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1970,6 +2001,43 @@ void RedrawIcon(HWND list, int index) {
     UpdateWindow(list);  // Now, so it's in step with the popup's animation.
 }
 
+// --- No selection square around the group ---
+//
+// Clicking an icon selects it, and Windows draws a see-through square around
+// a selected icon, and a fainter one around the icon the mouse is over. For a
+// group that only gets in the way: the square would still be there when the
+// popup shrinks back into the icon. So opening or closing a group takes both
+// off, and the "mouse is over it" one stays off until the mouse leaves the
+// icon. (Desktop's thread only.)
+
+struct {
+    int index = -1;           // The icon whose square stays off, or -1.
+    bool deselect = false;    // Take the selection off once more at the next
+                              // frame, in case the list selects the icon
+                              // after telling us about the click.
+} g_quietIcon;
+
+void QueueFrame();  // In section 9.
+
+void ClearIconHighlight(HWND list, int index, bool selection) {
+    if (selection) {
+        LVITEMW item = {};
+        item.stateMask = LVIS_SELECTED;  // The state itself is 0: not selected.
+        SendToList(list, LVM_SETITEMSTATE, index, (LPARAM)&item);
+    }
+    LRESULT hot = -1;
+    if (SendToList(list, LVM_GETHOTITEM, 0, 0, &hot) && hot == index) {
+        SendToList(list, LVM_SETHOTITEM, (WPARAM)-1, 0);
+    }
+}
+
+void QuietIcon(HWND list, int index, bool selection) {
+    g_quietIcon.index = index;
+    g_quietIcon.deselect = selection;
+    ClearIconHighlight(list, index, selection);
+    QueueFrame();
+}
+
 // Hides an icon. Returns a number for showing it again with RestoreOpenIcon.
 int HideOpenIcon(HWND list, int index, const std::wstring& name) {
     static int lastId = 0;
@@ -1989,7 +2057,11 @@ void RestoreOpenIcon(int& id) {
         g_hiddenIcons.erase(g_hiddenIcons.begin() + i);
         HWND list = g_desktopList;
         if (list && IsWindow(list)) {
-            RedrawIcon(list, FindHiddenIcon(list, icon));
+            int index = FindHiddenIcon(list, icon);
+            if (index >= 0 && index == g_quietIcon.index) {
+                ClearIconHighlight(list, index, false);
+            }
+            RedrawIcon(list, index);
         }
         break;
     }
@@ -2082,7 +2154,11 @@ bool ReadFolderViewItem(IFolderView* folderView, int index, DesktopItem* out) {
     out->isDirectory = false;
     if ((attributes & SFGAO_FILESYSTEM) &&
         SUCCEEDED(folder->GetDisplayNameOf(itemId, SHGDN_FORPARSING, &text))) {
-        StrRetToBufW(&text, itemId, buffer, ARRAYSIZE(buffer));
+        // (A path too long for the buffer would come out cut short, so leave it
+        // empty instead: the item can't be grouped, and nothing goes wrong.)
+        if (FAILED(StrRetToBufW(&text, itemId, buffer, ARRAYSIZE(buffer)))) {
+            buffer[0] = L'\0';
+        }
         out->path = buffer;
 
         DWORD fileAttributes = GetFileAttributesW(buffer);
@@ -2143,7 +2219,8 @@ bool CanBeGrouped(const DesktopItem& item) {
 // messages. Those message numbers come from RegisterWindowMessageW, which
 // hands out numbers no other program uses. (Fixed numbers like WM_APP + 1
 // are only safe in our own windows; the desktop window is Explorer's, and
-// Explorer may already use them.)
+// Explorer may already use them.) The mod's ID is part of the names, so another
+// version of this mod running at the same time doesn't get them mixed up.
 
 UINT g_msgGetItemPosition = 0;  // lParam: std::shared_ptr<PositionRequest>*
 UINT g_msgPlaceItem = 0;        // lParam: Placement*
@@ -2153,10 +2230,10 @@ constexpr UINT_PTR kPlacementTimer = 0x5DA6;  // An unusual number, to avoid
                                               // clashing with DefView's timers.
 
 void RegisterPlacementMessages() {
-    g_msgGetItemPosition = RegisterWindowMessageW(L"DesktopAppGroups_GetItemPosition");
-    g_msgPlaceItem = RegisterWindowMessageW(L"DesktopAppGroups_PlaceItem");
-    g_msgAnimate = RegisterWindowMessageW(L"DesktopAppGroups_Animate");
-    g_msgStopPlacing = RegisterWindowMessageW(L"DesktopAppGroups_StopPlacing");
+    g_msgGetItemPosition = RegisterWindowMessageW(L"DesktopAppGroups_GetItemPosition_" WH_MOD_ID);
+    g_msgPlaceItem = RegisterWindowMessageW(L"DesktopAppGroups_PlaceItem_" WH_MOD_ID);
+    g_msgAnimate = RegisterWindowMessageW(L"DesktopAppGroups_Animate_" WH_MOD_ID);
+    g_msgStopPlacing = RegisterWindowMessageW(L"DesktopAppGroups_StopPlacing_" WH_MOD_ID);
 }
 
 struct Placement {
@@ -2320,11 +2397,16 @@ void AskDesktopToPlace(const std::wstring& path, POINT position) {
 
 const WCHAR kGroupIniSection[] = L"DesktopAppGroups";
 
+// The desktop's thread and the group watcher both use these files, so only one
+// of them at a time. (If both locks are needed, g_storageLock comes first.)
+std::mutex g_iniLock;
+
 std::wstring ReadGroupIniValue(const std::wstring& folderPath, PCWSTR section,
                                PCWSTR key) {
     std::wstring iniPath = folderPath + L"\\desktop.ini";
     // Big enough for a long list of app names (the saved order).
     std::vector<WCHAR> value(32 * 1024, L'\0');
+    std::lock_guard<std::mutex> lock(g_iniLock);
     GetPrivateProfileStringW(section, key, L"", value.data(), (DWORD)value.size(),
                              iniPath.c_str());
     return value.data();
@@ -2336,59 +2418,130 @@ std::wstring ReadGroupIniValue(const std::wstring& folderPath, PCWSTR section,
 // Otherwise it uses the older one-byte-per-letter format, which garbles
 // letters outside your PC's language. So: create the file with the mark, or
 // convert an existing old-format file.
-void EnsureUnicodeGroupIni(const std::wstring& folderPath) {
-    std::wstring iniPath = folderPath + L"\\desktop.ini";
-    std::vector<char> oldBytes;
+//
+// Another program (OneDrive, an antivirus...) can have the file open just
+// then. That must never be mistaken for "there's no file", or everything in it
+// would be replaced by an empty one. So this only creates the file if Windows
+// says it doesn't exist, tries again for a moment if it's in use, and returns
+// false, leaving the file alone, if it can't be sure. Hold g_iniLock.
+bool EnsureUnicodeGroupIniLocked(const std::wstring& iniPath) {
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (attempt > 0) {
+            Sleep(20);
+        }
+        HANDLE file = CreateFileW(iniPath.c_str(), GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                  OPEN_EXISTING, 0, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            DWORD error = GetLastError();
+            if (error == ERROR_PATH_NOT_FOUND) {
+                return false;  // The folder itself is gone.
+            }
+            if (error != ERROR_FILE_NOT_FOUND) {
+                continue;
+            }
+            // CREATE_NEW fails if the file has appeared in the meantime.
+            file = CreateFileW(iniPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM, nullptr);
+            if (file == INVALID_HANDLE_VALUE) {
+                continue;
+            }
+            const WCHAR mark = 0xFEFF;
+            DWORD written = 0;
+            bool ok = WriteFile(file, &mark, sizeof(mark), &written, nullptr) &&
+                      written == sizeof(mark);
+            CloseHandle(file);
+            return ok;
+        }
 
-    HANDLE file = CreateFileW(iniPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                              OPEN_EXISTING, 0, nullptr);
-    if (file != INVALID_HANDLE_VALUE) {
+        std::vector<char> bytes;
         LARGE_INTEGER size = {};
-        GetFileSizeEx(file, &size);
-        if (size.QuadPart > 0 && size.QuadPart < 1024 * 1024) {
-            oldBytes.resize((size_t)size.QuadPart);
+        bool readAll = GetFileSizeEx(file, &size) && size.QuadPart < 1024 * 1024;
+        if (readAll && size.QuadPart > 0) {
+            bytes.resize((size_t)size.QuadPart);
             DWORD read = 0;
-            ReadFile(file, oldBytes.data(), (DWORD)oldBytes.size(), &read, nullptr);
-            oldBytes.resize(read);
+            readAll = ReadFile(file, bytes.data(), (DWORD)bytes.size(), &read, nullptr) &&
+                      read == bytes.size();
         }
         CloseHandle(file);
-        if (oldBytes.size() >= 2 && (BYTE)oldBytes[0] == 0xFF && (BYTE)oldBytes[1] == 0xFE) {
-            return;  // Already Unicode.
+        if (!readAll) {
+            continue;
+        }
+        if (bytes.size() >= 2 && (BYTE)bytes[0] == 0xFF && (BYTE)bytes[1] == 0xFE) {
+            return true;  // Already Unicode.
+        }
+
+        // Convert the old text (if any), and write it back after the mark.
+        // (Some programs save these files as UTF-8, which has a mark of its own.)
+        UINT codePage = CP_ACP;
+        size_t skip = 0;
+        if (bytes.size() >= 3 && (BYTE)bytes[0] == 0xEF && (BYTE)bytes[1] == 0xBB &&
+            (BYTE)bytes[2] == 0xBF) {
+            codePage = CP_UTF8;
+            skip = 3;
+        }
+        std::wstring text(1, (WCHAR)0xFEFF);
+        if (bytes.size() > skip) {
+            int count = (int)(bytes.size() - skip);
+            int length = MultiByteToWideChar(codePage, 0, bytes.data() + skip, count, nullptr, 0);
+            if (length <= 0) {
+                return false;
+            }
+            text.resize(1 + (size_t)length);
+            MultiByteToWideChar(codePage, 0, bytes.data() + skip, count, text.data() + 1, length);
+        }
+
+        // Written over the old text, not into an emptied file. (As Unicode it's
+        // never shorter, so nothing of the old text is left at the end...
+        // except from UTF-8, so set the length to be sure.)
+        SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+        file = CreateFileW(iniPath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        bool ok = false;
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD count = (DWORD)(text.size() * sizeof(WCHAR)), written = 0;
+            ok = WriteFile(file, text.data(), count, &written, nullptr) && written == count;
+            if (ok) {
+                SetEndOfFile(file);
+            }
+            CloseHandle(file);
+        }
+        SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        if (ok) {
+            return true;
         }
     }
+    return false;
+}
 
-    // Convert the old text (if any) to Unicode, and write it back after the mark.
-    std::wstring text;
-    if (!oldBytes.empty()) {
-        int length = MultiByteToWideChar(CP_ACP, 0, oldBytes.data(), (int)oldBytes.size(),
-                                         nullptr, 0);
-        text.resize(length);
-        MultiByteToWideChar(CP_ACP, 0, oldBytes.data(), (int)oldBytes.size(), text.data(),
-                            length);
-    }
-    text.insert(text.begin(), (WCHAR)0xFEFF);
-
-    SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_NORMAL);
-    file = CreateFileW(iniPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                       FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(file, text.data(), (DWORD)(text.size() * sizeof(WCHAR)), &written, nullptr);
-        CloseHandle(file);
-    }
-    SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+bool EnsureUnicodeGroupIni(const std::wstring& folderPath) {
+    std::lock_guard<std::mutex> lock(g_iniLock);
+    return EnsureUnicodeGroupIniLocked(folderPath + L"\\desktop.ini");
 }
 
 // Windows won't let programs overwrite hidden system files, so the hidden
 // and system flags come off while we write, and go back on afterwards.
-void WriteGroupIniValue(const std::wstring& folderPath, PCWSTR section,
+bool WriteGroupIniValue(const std::wstring& folderPath, PCWSTR section,
                         PCWSTR key, PCWSTR value) {
     std::wstring iniPath = folderPath + L"\\desktop.ini";
-    EnsureUnicodeGroupIni(folderPath);
+    std::lock_guard<std::mutex> lock(g_iniLock);
+    if (!EnsureUnicodeGroupIniLocked(iniPath)) {
+        Wh_Log(L"Couldn't open \"%s\", so nothing was saved in it", iniPath.c_str());
+        return false;
+    }
     SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_NORMAL);
-    WritePrivateProfileStringW(section, key, value, iniPath.c_str());
+    bool saved = false;
+    for (int attempt = 0; attempt < 5 && !saved; attempt++) {
+        if (attempt > 0) {
+            Sleep(20);  // Another program has it open. Try again in a moment.
+        }
+        saved = WritePrivateProfileStringW(section, key, value, iniPath.c_str()) != FALSE;
+    }
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, iniPath.c_str());  // Save now.
     SetFileAttributesW(iniPath.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+    if (!saved) {
+        Wh_Log(L"Couldn't save in \"%s\"", iniPath.c_str());
+    }
+    return saved;
 }
 
 // Lists the names in a group's [DesktopAppGroups] section (none if it has
@@ -2396,6 +2549,7 @@ void WriteGroupIniValue(const std::wstring& folderPath, PCWSTR section,
 std::vector<std::wstring> ReadGroupIniNames(const std::wstring& folderPath) {
     std::wstring iniPath = folderPath + L"\\desktop.ini";
     std::vector<WCHAR> buffer(8 * 1024, L'\0');
+    std::lock_guard<std::mutex> lock(g_iniLock);
     // Asking for a value with no name (nullptr) gives the list of names,
     // each ending with a 0.
     DWORD length = GetPrivateProfileStringW(kGroupIniSection, nullptr, L"", buffer.data(),
@@ -2447,6 +2601,10 @@ std::map<std::wstring, GroupValues> g_groupData;  // Folder ID -> its values.
 // The order last saved (in pieces) for each folder, so it's only written
 // again when it changes.
 std::map<std::wstring, std::wstring> g_savedOrders;
+// The list of IDs in storage is out of date: a group was added or removed, and
+// saving the list hasn't worked yet. It's tried again with every save until it
+// does, as a group that isn't in the list is forgotten at the next start.
+bool g_groupIdListChanged = false;
 
 // The start of the names of this account's values (see above). Set once in
 // Wh_ModInit. "" if Windows couldn't tell us the account's ID.
@@ -2744,7 +2902,9 @@ bool SaveGroupIdList() {
         }
         list += group.first;
     }
-    return WriteLongStoredText(UserValueName(L"GroupList"), list);
+    bool saved = WriteLongStoredText(UserValueName(L"GroupList"), list);
+    g_groupIdListChanged = !saved;
+    return saved;
 }
 
 // Saves one group's data from memory: the order in pieces (only if it
@@ -2819,7 +2979,8 @@ void SetStoredGroupValue(const std::wstring& id, PCWSTR name, PCWSTR value) {
     }
     // (A failed save is logged by WriteStoredText. The value stays in
     // memory, so it still works until Explorer restarts.)
-    if (SaveStoredGroup(id) && isNew) {
+    SaveStoredGroup(id);
+    if (isNew || g_groupIdListChanged) {
         SaveGroupIdList();
     }
 }
@@ -2873,11 +3034,12 @@ void MoveGroupData(const std::wstring& folderPath, const std::wstring& id, bool 
             }
             values = group->second;
         }
+        bool allSaved = true;
         for (const auto& value : values) {
-            WriteGroupIniValue(folderPath, kGroupIniSection, value.first.c_str(),
-                               value.second.c_str());
+            allSaved = allSaved && WriteGroupIniValue(folderPath, kGroupIniSection,
+                                                      value.first.c_str(), value.second.c_str());
         }
-        if (ReadGroupIniNames(folderPath).size() < values.size()) {
+        if (!allSaved || ReadGroupIniNames(folderPath).size() < values.size()) {
             Wh_Log(L"Couldn't move the data for \"%s\" into its folder", folderPath.c_str());
             return;
         }
@@ -2895,12 +3057,11 @@ void MoveGroupData(const std::wstring& folderPath, const std::wstring& id, bool 
                 g_groupData[id][name] = ReadGroupIniValue(folderPath, kGroupIniSection,
                                                           name.c_str());
             }
-            if (!SaveStoredGroup(id)) {
+            g_groupIdListChanged = g_groupIdListChanged || isNew;
+            // Both have to work before the data is removed from desktop.ini.
+            if (!SaveStoredGroup(id) || (g_groupIdListChanged && !SaveGroupIdList())) {
                 Wh_Log(L"Couldn't save the data for \"%s\" in storage", folderPath.c_str());
                 return;
-            }
-            if (isNew) {
-                SaveGroupIdList();
             }
         }
         // Writing "no name" (nullptr) removes the whole section.
@@ -3618,40 +3779,59 @@ IconImage LoadItemIconFromWindows(const std::wstring& path, int pixels) {
     return image;
 }
 
-// The same, but remembered, so opening a group again is instant. An icon is
-// fetched again if its file changed, or after an hour. (The desktop's thread
-// and the group watcher both use this, hence the lock.)
-IconImage LoadItemIcon(const std::wstring& path, int pixels) {
-    struct Remembered {
-        ULONGLONG fileTime;
-        ULONGLONG loadedAt;
-        IconImage icon;
-    };
-    static std::mutex lock;
-    static std::map<std::wstring, Remembered> icons;
+// Icons fetched before, so opening a group again is instant. An icon is
+// fetched again if its file changed, or after an hour (a minute, if Windows
+// had none for it). Several threads use this, hence the lock.
+struct RememberedIcon {
+    ULONGLONG fileTime;
+    ULONGLONG loadedAt;
+    IconImage icon;
+};
+std::mutex g_rememberedIconsLock;
+std::map<std::wstring, RememberedIcon> g_rememberedIcons;
 
+std::wstring IconKey(const std::wstring& path, int pixels) {
+    return std::to_wstring(pixels) + L"|" + path;
+}
+
+ULONGLONG LastChanged(const std::wstring& path) {
     WIN32_FILE_ATTRIBUTE_DATA file = {};
     GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &file);
-    ULONGLONG fileTime = ((ULONGLONG)file.ftLastWriteTime.dwHighDateTime << 32) |
-                         file.ftLastWriteTime.dwLowDateTime;
-    ULONGLONG now = GetTickCount64();
-    std::wstring key = std::to_wstring(pixels) + L"|" + path;
-    {
-        std::lock_guard<std::mutex> hold(lock);
-        auto found = icons.find(key);
-        if (found != icons.end() && found->second.fileTime == fileTime &&
-            now - found->second.loadedAt < 60 * 60 * 1000) {
-            return found->second.icon;
-        }
+    return ((ULONGLONG)file.ftLastWriteTime.dwHighDateTime << 32) |
+           file.ftLastWriteTime.dwLowDateTime;
+}
+
+// The remembered icon, if there is one and it's still good.
+bool FindRememberedIcon(const std::wstring& path, int pixels, IconImage* icon) {
+    ULONGLONG fileTime = LastChanged(path);
+    std::lock_guard<std::mutex> hold(g_rememberedIconsLock);
+    auto found = g_rememberedIcons.find(IconKey(path, pixels));
+    if (found == g_rememberedIcons.end() || found->second.fileTime != fileTime) {
+        return false;
     }
-    IconImage icon = LoadItemIconFromWindows(path, pixels);
-    if (icon.size > 0) {
-        std::lock_guard<std::mutex> hold(lock);
-        if (icons.size() >= 400) {
-            icons.clear();  // Don't let it grow forever.
-        }
-        icons[key] = {fileTime, now, icon};
+    ULONGLONG keep = found->second.icon.size > 0 ? 60 * 60 * 1000 : 60 * 1000;
+    if (GetTickCount64() - found->second.loadedAt >= keep) {
+        return false;
     }
+    *icon = found->second.icon;
+    return true;
+}
+
+// The remembered icon, or a new one from Windows. That can take a while (for a
+// shortcut to a network drive that isn't there, many seconds), so the popup's
+// apps use RequestIcon instead (section 9).
+IconImage LoadItemIcon(const std::wstring& path, int pixels) {
+    IconImage icon;
+    if (FindRememberedIcon(path, pixels, &icon)) {
+        return icon;
+    }
+    ULONGLONG fileTime = LastChanged(path);
+    icon = LoadItemIconFromWindows(path, pixels);
+    std::lock_guard<std::mutex> hold(g_rememberedIconsLock);
+    if (g_rememberedIcons.size() >= 400) {
+        g_rememberedIcons.clear();  // Don't let it grow forever.
+    }
+    g_rememberedIcons[IconKey(path, pixels)] = {fileTime, GetTickCount64(), icon};
     return icon;
 }
 
@@ -3926,7 +4106,12 @@ bool ApplyGroupIcon(const std::wstring& folderPath,
     // behind Properties > Customize > Change Icon. It updates desktop.ini and
     // tells Explorer to forget its cached copy of the folder's settings.
     // (It only changes the icon line, so any [DesktopAppGroups] data stays.)
-    EnsureUnicodeGroupIni(folderPath);  // Before Windows creates it the old way.
+    if (!EnsureUnicodeGroupIni(folderPath)) {  // Before Windows creates it the old way.
+        Wh_Log(L"  Couldn't open the folder's desktop.ini");
+        SetFileAttributesW(iconPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(iconPath.c_str());
+        return false;
+    }
     std::vector<WCHAR> iconPathBuffer(iconPath.begin(), iconPath.end());
     iconPathBuffer.push_back(L'\0');
     SHFOLDERCUSTOMSETTINGS settings = {};
@@ -3938,6 +4123,8 @@ bool ApplyGroupIcon(const std::wstring& folderPath,
                                                   FCS_FORCEWRITE);
     if (FAILED(result)) {
         Wh_Log(L"  Couldn't set the folder icon (error 0x%08X)", (unsigned)result);
+        SetFileAttributesW(iconPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(iconPath.c_str());
         return false;
     }
     WriteGroupValue(folderPath, L"IconVersion", std::to_wstring(kIconVersion).c_str());
@@ -4301,6 +4488,8 @@ void DissolveGroup(const std::wstring& folderPath,
     // new name ("App (2)") if the desktop already has one with the same name.
     if (!entries.empty()) {
         std::wstring desktopPath = folderPath.substr(0, folderPath.find_last_of(L'\\'));
+        std::wstring newPath = desktopPath + L"\\" + FileNameOf(entries[0].path);
+        bool nameTaken = GetFileAttributesW(newPath.c_str()) != INVALID_FILE_ATTRIBUTES;
         ComPtr<IFileOperation> operation;
         ComPtr<IShellItem> source;
         ComPtr<IShellItem> destination;
@@ -4331,9 +4520,9 @@ void DissolveGroup(const std::wstring& folderPath,
 
         // Put it where the group was. (If the desktop already had an app with
         // the same name, Windows renamed this one, and it lands in the next
-        // free spot instead.)
-        if (knowPosition) {
-            AskDesktopToPlace(desktopPath + L"\\" + FileNameOf(entries[0].path), groupPosition);
+        // free spot instead. The other one must stay where it is.)
+        if (knowPosition && !nameTaken) {
+            AskDesktopToPlace(newPath, groupPosition);
         }
     }
 
@@ -4392,16 +4581,11 @@ void CheckGroup(const std::wstring& folderPath) {
     RefreshGroupIcon(folderPath, entries);
 }
 
-DWORD WINAPI GroupWatcherThread(LPVOID) {
-    // COM must be set up on each thread that uses it (for the icon drawing).
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+enum class WatchResult { Stopping, DesktopMoved, Failed };
 
-    std::wstring desktopPath = GetDesktopFolderPath();
-    if (desktopPath.empty()) {
-        Wh_Log(L"Group watcher: couldn't find the Desktop folder");
-        CoUninitialize();
-        return 0;
-    }
+// Watches the groups in `desktopPath` until the mod stops, the Desktop folder
+// moves somewhere else (OneDrive can do that), or something goes wrong.
+WatchResult WatchGroups(const std::wstring& desktopPath) {
 
     // First, check every group once: draw icons for any that need one, and
     // remove any that are down to one app.
@@ -4417,8 +4601,7 @@ DWORD WINAPI GroupWatcherThread(LPVOID) {
         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
     if (directory == INVALID_HANDLE_VALUE) {
         Wh_Log(L"Group watcher: couldn't watch the Desktop folder");
-        CoUninitialize();
-        return 0;
+        return WatchResult::Failed;
     }
 
     alignas(DWORD) BYTE buffer[16 * 1024];
@@ -4426,6 +4609,8 @@ DWORD WINAPI GroupWatcherThread(LPVOID) {
     overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::set<std::wstring> changedGroups;
     bool reading = false;
+    WatchResult result = WatchResult::Failed;
+    constexpr DWORD kCheckDesktopMilliseconds = 60 * 1000;
 
     while (true) {
         if (!reading) {
@@ -4443,11 +4628,13 @@ DWORD WINAPI GroupWatcherThread(LPVOID) {
         // Wait for: the mod stopping, changes arriving, a request from the
         // popup, or (if changes are waiting to be handled) 100 ms of quiet.
         HANDLE events[] = {g_watcherStopEvent, overlapped.hEvent, g_watcherWakeEvent};
-        DWORD timeout = changedGroups.empty() ? INFINITE : 100;
+        // Once a minute, also check the Desktop folder is still the same one.
+        DWORD timeout = changedGroups.empty() ? kCheckDesktopMilliseconds : 100;
         DWORD woke = WaitForMultipleObjects(3, events, FALSE, timeout);
 
         if (woke == WAIT_OBJECT_0) {
-            break;  // The mod is stopping.
+            result = WatchResult::Stopping;
+            break;
         }
 
         if (woke == WAIT_OBJECT_0 + 2) {
@@ -4464,12 +4651,26 @@ DWORD WINAPI GroupWatcherThread(LPVOID) {
             continue;
         }
 
+        if (woke == WAIT_TIMEOUT && changedGroups.empty()) {
+            std::wstring current = GetDesktopFolderPath();
+            if (!current.empty() && _wcsicmp(current.c_str(), desktopPath.c_str()) != 0) {
+                Wh_Log(L"Group watcher: the Desktop folder moved");
+                result = WatchResult::DesktopMoved;
+                break;
+            }
+            continue;
+        }
+
         if (woke == WAIT_TIMEOUT) {
             for (const std::wstring& group : changedGroups) {
                 CheckGroup(desktopPath + L"\\" + group);
             }
             changedGroups.clear();
             continue;
+        }
+
+        if (woke != WAIT_OBJECT_0 + 1) {
+            break;  // Waiting failed.
         }
 
         // Changes arrived.
@@ -4523,9 +4724,27 @@ DWORD WINAPI GroupWatcherThread(LPVOID) {
     }
     CloseHandle(overlapped.hEvent);
     CloseHandle(directory);
+    return result;
+}
+
+DWORD WINAPI GroupWatcherThread(LPVOID) {
+    // COM must be set up on each thread that uses it (for the icon drawing).
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    while (true) {
+        std::wstring desktopPath = GetDesktopFolderPath();
+        WatchResult result =
+            desktopPath.empty() ? WatchResult::Failed : WatchGroups(desktopPath);
+        // After a problem, try again in half a minute, unless the mod stops.
+        DWORD pause = result == WatchResult::Failed ? 30 * 1000 : 0;
+        if (result == WatchResult::Stopping ||
+            WaitForSingleObject(g_watcherStopEvent, pause) != WAIT_TIMEOUT) {
+            break;
+        }
+    }
     CoUninitialize();
     return 0;
 }
+
 
 void StartGroupWatcher() {
     if (g_watcherThread) {
@@ -4676,8 +4895,14 @@ private:
     }
 
     // Like GetIconUnderCursor, but ignores the icons being dragged, since the
-    // pointer starts out on top of them.
+    // pointer starts out on top of them. And only where the desktop can be
+    // seen: over a window, the icons behind it don't count, or dropping a
+    // file into that window would make a group on the desktop instead.
     int GetOtherIconUnderCursor() {
+        POINT cursor;
+        if (!GetCursorPos(&cursor) || WindowFromPoint(cursor) != m_list) {
+            return -1;
+        }
         int icon = GetIconUnderCursor(m_list);
         for (int dragged : m_draggedIcons) {
             if (icon == dragged) {
@@ -4795,6 +5020,7 @@ HRESULT WINAPI DoDragDrop_Hook(IDataObject* dataObject, IDropSource* dropSource,
 // (see RegisterWindowClasses in section 12).
 std::wstring g_popupClassName;
 std::wstring g_panelClassName;  // The settings panel's (further down).
+std::wstring g_stageClassName;  // The animation window's (see OpenStage).
 bool g_windowClassesRegistered = false;
 HMODULE g_module = nullptr;  // This mod's DLL, needed to register the class.
 std::atomic<HWND> g_popupWindow{nullptr};
@@ -4817,6 +5043,9 @@ constexpr UINT kMsgFinishRename = WM_APP + 1;
 // mod is being unloaded, since its code is about to be removed from Explorer.
 constexpr UINT kMsgCloseNow = WM_APP + 2;
 
+// And another: "an app's icon has been fetched" (see "Fetching icons").
+constexpr UINT kMsgIconFetched = WM_APP + 3;
+
 // The settings panel (further down) is opened from the popup.
 void ToggleSettingsPanel(HWND popup);
 void CloseSettingsPanel();
@@ -4833,6 +5062,8 @@ struct PopupItem {
     IconImage icon;
     bool iconLoaded = false;  // Icons are fetched when first shown (see
                               // DrawPopupApp), so big folders open quickly.
+    bool iconRequested = false;  // It's being fetched (see RequestIcon).
+    bool iconLate = false;       // ...and has been for a while already.
     float x = 0, y = 0;  // Where it's drawn right now (top-left corner, before
                          // scrolling). This differs from its slot while it
                          // slides into place.
@@ -4846,16 +5077,20 @@ struct PopupItem {
 // carry on closing on its own (see g_closingStages).
 struct StageState {
     int animation = 0;            // 0 = none, 1 = opening, 2 = closing.
-    double animationStart = 0;    // See PreciseMilliseconds.
+    float phase = 1;              // How far along it is: 0 = the group's icon,
+                                  // 1 = the popup. Opening moves it up, closing
+                                  // moves it down, so turning around halfway
+                                  // plays the same motion backwards.
+    bool openingCurve = true;     // Which motion that is: the one for opening,
+                                  // or the one for closing (see StepStage).
+    double lastStep = 0;          // When it last moved (PreciseMilliseconds).
     float visibility = 1;         // 0 = looks like the group's icon, 1 = the
                                   // popup. In between, one fades to the other.
-    float closeFrom = 1;          // The visibility closing started from.
     std::shared_ptr<IconCanvas> snapshot;  // The popup, drawn once for the
                                            // whole animation.
     IconImage morphIcon;          // The group's icon at its size on the desktop,
     IconImage morphIconBig;       // and a big one, for while it's growing.
-    RECT currentRect = {};        // Where the animated popup is right now...
-    RECT closeFromRect = {};      // ...and where it was when closing started.
+    RECT currentRect = {};        // Where the animated popup is right now.
     HWND stage = nullptr;         // The window the animation plays in...
     RECT stageRect = {};          // ...its position on screen...
     HDC stageDc = nullptr;        // ...and the picture shown in it.
@@ -4869,11 +5104,11 @@ struct StageState {
     int backdropWidth = 0, backdropHeight = 0;
     RECT backdropRect = {};       // ...and the part of the screen it covers.
     std::vector<Pixel> stageBackdrop;  // The same, at the stage's full size.
-    std::vector<Pixel> labelPixels;  // The icon's label and highlight, as they
-    RECT labelRect = {};             // looked on the desktop, and where.
-    float labelOpacity = 0;          // They fade out while opening, and back in
-    float labelFrom = 0;             // while closing (from this opacity).
-    RECT iconRect = {};           // The group's icon on screen...
+    std::vector<Pixel> labelPixels;  // The icon's label, as it looked on the
+    RECT labelRect = {};             // desktop, and where. It fades out while
+    float labelOpacity = 0;          // opening, and back in while closing.
+    RECT itemRect = {};           // The group's icon and label on screen...
+    RECT iconRect = {};           // ...just the icon...
     RECT fullRect = {};           // ...and the popup's full position.
     COLORREF stageColor = 0;      // The popup's background colour, how strong
     float stageStrength = 1;      // it is over the blur, and how round its
@@ -4887,6 +5122,9 @@ struct StageState {
     int hiddenIconId = 0;         // The desktop icon hidden for this popup.
     std::wstring stagePath;       // Which group it is.
 };
+
+// Groups that are still closing while another one opens.
+std::vector<std::unique_ptr<StageState>> g_closingStages;
 
 // Everything the popup needs. Only touched on the desktop's thread.
 struct : StageState {
@@ -4919,9 +5157,7 @@ struct : StageState {
     bool dark = false;
     bool highContrast = false;    // A high contrast theme is on.
     bool glass = false;           // Using the blurred background.
-    SIZE layoutSize = {};         // The popup's full size. While it's
-                                  // animating, the window is smaller.
-    RECT itemRect = {};           // The group's icon and label on screen.
+    SIZE layoutSize = {};         // The popup's size.
     RECT workArea = {};           // The screen, minus the taskbar.
     int columns = 4;              // Layout settings for this group
     int iconSize = 48;            // (see "Group settings" in section 5).
@@ -5323,13 +5559,17 @@ void ResetItemIcons() {
     for (PopupItem& item : g_popup.items) {
         item.icon = {};
         item.iconLoaded = false;
+        item.iconRequested = false;
+        item.iconLate = false;
     }
 }
 
 void CloseStage(StageState& stage);  // Below, with the opening and closing animation.
+void ForgetIconRequests();           // Just below.
 
 void FreePopupResources() {
     CloseStage(g_popup);
+    ForgetIconRequests();
     g_popup.backdrop.clear();
     g_popup.look.reset();
     g_popup.labelPixels.clear();
@@ -5368,6 +5608,173 @@ void FreePopupResources() {
     g_popup.morphIcon = {};
     g_popup.morphIconBig = {};
     g_popup.trackingMouse = false;
+}
+
+// --- Fetching icons ----------------------------------------------------------
+//
+// Asking Windows for an icon is usually quick, but not always: for a shortcut to
+// a network drive that isn't there, it can take many seconds. The popup lives on
+// the desktop's thread, so waiting there would freeze the whole desktop. So a
+// few threads of our own fetch the icons. The popup waits just a moment for them
+// before it opens; any that take longer appear once they arrive.
+
+struct IconRequest {
+    std::wstring path;
+    int pixels;
+};
+struct FetchedIcon {
+    std::wstring path;
+    int pixels;
+    IconImage icon;
+};
+
+std::mutex g_iconRequestsLock;  // For everything below, except g_iconThreads.
+std::condition_variable g_iconRequested;  // Wakes the threads up.
+std::condition_variable g_iconFetched;    // Wakes the popup up while it waits.
+std::deque<IconRequest> g_iconRequests;   // Still to do.
+std::set<std::wstring> g_iconsInProgress;  // Being fetched right now (IconKey).
+std::vector<FetchedIcon> g_fetchedIcons;  // Done, for the popup to pick up.
+bool g_iconThreadsStopping = false;
+std::vector<HANDLE> g_iconThreads;        // Desktop's thread, and Wh_ModUninit.
+
+DWORD WINAPI IconThread(LPVOID) {
+    HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::unique_lock<std::mutex> lock(g_iconRequestsLock);
+    while (true) {
+        g_iconRequested.wait(lock,
+                             [] { return g_iconThreadsStopping || !g_iconRequests.empty(); });
+        if (g_iconThreadsStopping) {
+            break;
+        }
+        IconRequest request = g_iconRequests.front();
+        g_iconRequests.pop_front();
+        std::wstring key = IconKey(request.path, request.pixels);
+        g_iconsInProgress.insert(key);
+        lock.unlock();
+        IconImage icon = LoadItemIcon(request.path, request.pixels);
+        lock.lock();
+        g_iconsInProgress.erase(key);
+        if (HWND popup = g_popupWindow) {
+            g_fetchedIcons.push_back({request.path, request.pixels, std::move(icon)});
+            PostMessageW(popup, kMsgIconFetched, 0, 0);
+        }
+        g_iconFetched.notify_all();
+    }
+    lock.unlock();
+    if (SUCCEEDED(com)) {
+        CoUninitialize();
+    }
+    return 0;
+}
+
+// Asks the threads for an icon. Sets `late` if they've been at it since before
+// this popup opened. False if there are no threads to ask.
+bool RequestIcon(const std::wstring& path, int pixels, bool* late) {
+    if (g_iconThreads.empty()) {
+        for (int i = 0; i < 3; i++) {
+            if (HANDLE thread = CreateThread(nullptr, 0, IconThread, nullptr, 0, nullptr)) {
+                g_iconThreads.push_back(thread);
+            }
+        }
+        if (g_iconThreads.empty()) {
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_iconRequestsLock);
+        // Being fetched already (for a popup you closed again)? Then it's on
+        // its way.
+        if (g_iconsInProgress.count(IconKey(path, pixels))) {
+            *late = true;
+            return true;
+        }
+        g_iconRequests.push_back({path, pixels});
+    }
+    g_iconRequested.notify_one();
+    return true;
+}
+
+// Forgets what's still to do, when the popup closes.
+void ForgetIconRequests() {
+    std::lock_guard<std::mutex> lock(g_iconRequestsLock);
+    g_iconRequests.clear();
+    g_fetchedIcons.clear();
+}
+
+void StopIconThreads() {
+    {
+        std::lock_guard<std::mutex> lock(g_iconRequestsLock);
+        g_iconThreadsStopping = true;
+        g_iconRequests.clear();
+    }
+    g_iconRequested.notify_all();
+    for (HANDLE thread : g_iconThreads) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+    g_iconThreads.clear();
+}
+
+// Gives an app its icon if it's remembered, or else asks for it.
+void PrepareItemIcon(PopupItem& item, int pixels) {
+    if (item.iconLoaded || item.iconRequested) {
+        return;
+    }
+    if (FindRememberedIcon(item.path, pixels, &item.icon)) {
+        item.iconLoaded = true;
+    } else if (RequestIcon(item.path, pixels, &item.iconLate)) {
+        item.iconRequested = true;
+    } else {
+        item.icon = LoadItemIcon(item.path, pixels);
+        item.iconLoaded = true;
+    }
+}
+
+// Hands the icons that have arrived to their apps. Returns whether there were
+// any.
+bool TakeFetchedIcons() {
+    std::vector<FetchedIcon> fetched;
+    {
+        std::lock_guard<std::mutex> lock(g_iconRequestsLock);
+        fetched.swap(g_fetchedIcons);
+    }
+    int pixels = Px(ItemIconSize());
+    bool any = false;
+    for (FetchedIcon& icon : fetched) {
+        for (PopupItem& item : g_popup.items) {
+            if (!item.iconLoaded && icon.pixels == pixels && item.path == icon.path) {
+                item.icon = icon.icon;
+                item.iconLoaded = true;
+                any = true;
+            }
+        }
+    }
+    return any;
+}
+
+// Before the popup opens: gets the icons of the apps that will be in view,
+// waiting up to `milliseconds` for them.
+void WaitForVisibleIcons(int milliseconds) {
+    int rows = g_popup.viewportHeight / Px(CellHeight()) + 1;
+    size_t count = std::min(g_popup.items.size(), (size_t)(rows * PopupColumns()));
+    ULONGLONG giveUp = GetTickCount64() + milliseconds;
+    for (size_t i = 0; i < count; i++) {
+        PrepareItemIcon(g_popup.items[i], Px(ItemIconSize()));
+    }
+    while (true) {
+        TakeFetchedIcons();
+        bool waiting = false;
+        for (size_t i = 0; i < count; i++) {
+            waiting = waiting || (!g_popup.items[i].iconLoaded && !g_popup.items[i].iconLate);
+        }
+        ULONGLONG now = GetTickCount64();
+        if (!waiting || now >= giveUp) {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(g_iconRequestsLock);
+        g_iconFetched.wait_for(lock, std::chrono::milliseconds(giveUp - now),
+                               [] { return !g_fetchedIcons.empty(); });
+    }
 }
 
 // --- Drawing text on a see-through background --------------------------------
@@ -5619,10 +6026,7 @@ void DrawPopupApp(IconCanvas& canvas, PopupItem& item, const RECT& cell,
     }
 
     int iconPixels = Px(ItemIconSize());
-    if (!item.iconLoaded) {
-        item.icon = LoadItemIcon(item.path, iconPixels);
-        item.iconLoaded = true;
-    }
+    PrepareItemIcon(item, iconPixels);  // (Nothing is drawn until it's here.)
 
     if (g_popup.listView) {
         int iconLeft = cell.left + Px(10);
@@ -5684,10 +6088,8 @@ RECT FloatingCellRect() {
     return cell;
 }
 
-// Draws the whole popup into a canvas, then copies it to the screen in one go
-// (so there's no flicker).
-// For the open/close animation: resizes the finished picture to the window's
-// current size, and fades it. Each target pixel blends the four nearest
+// Resizes a finished picture to `width` x `height`, and fades it (for the
+// settings panel as it slides open). Each target pixel blends the four nearest
 // source pixels ("bilinear" sampling), so it looks smooth rather than blocky.
 // (Whole-number arithmetic, as this runs for every pixel of every frame.)
 std::vector<Pixel> ScaleAndFade(const IconCanvas& canvas, int width, int height,
@@ -5947,33 +6349,91 @@ void SetPopupHovered(HWND window, int index) {
     }
 }
 
-void LaunchPopupItem(HWND window, int index) {
-    // Copy the path first: closing the popup frees the item list.
-    std::wstring path = g_popup.items[index].path;
-    DestroyWindow(window);
+// --- Opening things ---
+//
+// Opening an app can keep Windows busy for a while, and until it's done, nothing
+// else happens on the thread that asked. On the desktop's thread that would
+// freeze the popup's closing animation (and the desktop), so it's done on a
+// thread of its own.
 
+struct LaunchRequest {
+    std::wstring path;
+    std::wstring folder;  // The folder it starts in. "" for the default.
+};
+std::vector<HANDLE> g_launchThreads;  // Desktop's thread, and Wh_ModUninit.
+
+void Launch(const LaunchRequest& request) {
     SHELLEXECUTEINFOW info = {};
     info.cbSize = sizeof(info);
-    info.lpFile = path.c_str();
+    // NOASYNC: finish everything before returning, as this thread ends then.
+    info.fMask = SEE_MASK_NOASYNC;
+    info.lpFile = request.path.c_str();
+    info.lpDirectory = request.folder.empty() ? nullptr : request.folder.c_str();
     info.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&info)) {
-        Wh_Log(L"Couldn't launch it (error %u)", (unsigned)GetLastError());
+        Wh_Log(L"Couldn't open \"%s\" (error %u)", request.path.c_str(),
+               (unsigned)GetLastError());
     }
+}
+
+DWORD WINAPI LaunchThread(LPVOID parameter) {
+    std::unique_ptr<LaunchRequest> request((LaunchRequest*)parameter);
+    HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    Launch(*request);
+    if (SUCCEEDED(com)) {
+        CoUninitialize();
+    }
+    return 0;
+}
+
+void LaunchInBackground(const std::wstring& path, const std::wstring& folder) {
+    // Forget the threads that have finished.
+    for (size_t i = 0; i < g_launchThreads.size();) {
+        if (WaitForSingleObject(g_launchThreads[i], 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_launchThreads[i]);
+            g_launchThreads.erase(g_launchThreads.begin() + i);
+        } else {
+            i++;
+        }
+    }
+    auto* request = new LaunchRequest{path, folder};  // The thread frees it.
+    HANDLE thread = CreateThread(nullptr, 0, LaunchThread, request, 0, nullptr);
+    if (!thread) {
+        LaunchThread(request);  // No thread, so do it here instead.
+        return;
+    }
+    g_launchThreads.push_back(thread);
+}
+
+void WaitForLaunches() {
+    for (HANDLE thread : g_launchThreads) {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+    g_launchThreads.clear();
+}
+
+void ClosePopupAnimated(HWND window);  // Further down.
+
+// Opens an app in the group, while the popup shrinks back into the icon.
+void LaunchPopupItem(HWND window, int index) {
+    // Copy the path first: closing the popup can free the item list.
+    std::wstring path = g_popup.items[index].path;
+    // Programs start in their own folder, as they do from File Explorer.
+    // Shortcuts say themselves where theirs start.
+    std::wstring folder;
+    if (_wcsicmp(PathFindExtensionW(path.c_str()), L".lnk") != 0) {
+        folder = path.substr(0, path.find_last_of(L'\\'));
+    }
+    ClosePopupAnimated(window);
+    LaunchInBackground(path, folder);
 }
 
 // Opens the group (or folder) as a normal File Explorer window.
 void OpenFolderInExplorer(HWND window) {
     std::wstring path = g_popup.folderPath;
-    DestroyWindow(window);
-
-    SHELLEXECUTEINFOW info = {};
-    info.cbSize = sizeof(info);
-    info.lpVerb = L"open";
-    info.lpFile = path.c_str();
-    info.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&info)) {
-        Wh_Log(L"Couldn't open the folder (error %u)", (unsigned)GetLastError());
-    }
+    ClosePopupAnimated(window);
+    LaunchInBackground(path, L"");
 }
 
 // --- Renaming ----------------------------------------------------------------
@@ -6005,6 +6465,11 @@ void RenameGroup(const std::wstring& typedName) {
     std::wstring parent = oldPath.substr(0, lastSlash);
     std::wstring oldName = oldPath.substr(lastSlash + 1);
 
+    // Nothing typed? (The name shown can differ from the folder's real one, for
+    // folders Windows translates, so check that first.)
+    if (typedName == g_popup.title) {
+        return;
+    }
     std::wstring newName = CleanGroupName(typedName);
     if (newName.empty() || newName == oldName) {
         return;
@@ -6047,12 +6512,18 @@ void RenameGroup(const std::wstring& typedName) {
     }
 
     Wh_Log(L"Renamed group \"%s\" to \"%s\"", oldName.c_str(), newName.c_str());
+    // Windows may have shown a question meanwhile, during which you can open
+    // another group. Then g_popup is about that one, so leave it alone.
+    if (g_popup.folderPath != oldPath) {
+        return;
+    }
     g_popup.folderPath = newPath;
     g_popup.title = newName;
     g_popup.labelPixels.clear();  // It shows the old name.
     // The apps' paths include the folder name, so update those too.
     for (PopupItem& item : g_popup.items) {
         item.path = newPath + item.path.substr(oldPath.size());
+        item.iconRequested = false;  // Ask again, under the new path.
     }
 }
 
@@ -6399,8 +6870,6 @@ void DragScrollBar(HWND window, POINT point) {
 constexpr UINT_PTR kLeaveTimer = 5;
 constexpr int kCloseAfterLeavingMilliseconds = 400;
 
-void ClosePopupAnimated(HWND window);
-
 void CheckMouseLeft(HWND window) {
     if (!g_popup.closeOnLeave || g_popup.animation == 2) {
         return;
@@ -6526,6 +6995,8 @@ void FinishReorder(HWND window, bool keep) {
 constexpr UINT kFirstMenuCommand = 1;
 constexpr UINT kLastMenuCommand = 0x7FFF;
 
+void ClosePopupBeforeCommand(HWND window);  // Further down.
+
 void ShowContextMenu(HWND window, const std::wstring& path, POINT screenPoint) {
     ComPtr<IShellItem> item;
     ComPtr<IContextMenu> menu;
@@ -6577,12 +7048,9 @@ void ShowContextMenu(HWND window, const std::wstring& path, POINT screenPoint) {
         return;
     }
 
-    // Like the Start menu, the popup goes away once you pick a command. Hide
-    // it now, and destroy it after the command has run.
-    CloseSettingsPanel();
-    ShowWindow(window, SW_HIDE);
-    RestoreOpenIcon(g_popup.hiddenIconId);
-
+    // Like the Start menu, the popup goes away once you pick a command. Close
+    // it now, and destroy its (hidden) window after the command has run.
+    ClosePopupBeforeCommand(window);
 
     // Any windows the command opens (like Properties, or "Are you sure?")
     // belong to the desktop rather than the popup, so they don't vanish
@@ -7002,8 +7470,6 @@ std::vector<Pixel> ShrinkToCells(const Pixel* pixels, int width, int cell, int c
     return cells;
 }
 
-extern std::vector<std::unique_ptr<StageState>> g_closingStages;  // Further down.
-
 // Copies part of the screen. Empty if it fails.
 std::vector<Pixel> CopyScreen(const RECT& area) {
     std::vector<Pixel> pixels;
@@ -7038,8 +7504,7 @@ std::vector<Pixel> CopyScreen(const RECT& area) {
     return pixels;
 }
 
-// Remembers how the icon's label and highlight look, so they can fade instead
-// of vanishing. The picture includes the wallpaper, so fading it out shows
+// Remembers how the icon's label looks, so it can fade instead of vanishing. The picture includes the wallpaper, so fading it out shows
 // exactly what's left when the icon is hidden. The icon itself is painted
 // over (row by row, from what's on either side of it), as it's animated
 // separately.
@@ -7089,7 +7554,7 @@ void CaptureLabel() {
     g_popup.labelOpacity = 1;
 }
 
-// Puts the label and highlight underneath what's been drawn on the stage.
+// Puts the label underneath what's been drawn on the stage.
 void DrawLabelUnder(StageState& a, int stride, int stageHeight) {
     int strength = (int)std::lround(std::clamp(a.labelOpacity, 0.0f, 1.0f) * 255);
     if (a.labelPixels.empty() || strength == 0) {
@@ -7173,7 +7638,9 @@ void CaptureBackdrop() {
         int right = (int)std::ceil((float)(item.right - area.left) / cell) + 1;
         int top = std::max(0, (int)std::floor((float)(item.top - area.top) / cell) - 1);
         int bottom = std::min(rows, (int)std::ceil((float)(item.bottom - area.top) / cell) + 1);
-        for (int y = top; y < bottom && (left >= 0 || right < columns); y++) {
+        // (Not if the icon is entirely outside the picture, or takes up all of it.)
+        bool canFill = right >= 0 && left < columns && (left >= 0 || right < columns);
+        for (int y = top; y < bottom && canFill; y++) {
             Pixel* row = &cells[(size_t)y * columns];
             Pixel from = row[left >= 0 ? left : right], to = row[right < columns ? right : left];
             for (int x = std::max(0, left); x < std::min(columns, right); x++) {
@@ -7223,6 +7690,39 @@ void ShowStageFrame(StageState& a, BYTE opacity) {
                         &blend, ULW_ALPHA);
 }
 
+// The stage only shows a picture. It catches clicks, so they don't reach what's
+// behind it, except on the group's icon: there they go through to the desktop,
+// so you can click the group again without waiting for the animation.
+LRESULT CALLBACK StageWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    BusyScope busy;
+    if (message == WM_NCHITTEST) {
+        POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const StageState* shown = g_popup.stage == window ? &g_popup : nullptr;
+        for (const auto& closing : g_closingStages) {
+            if (closing->stage == window) {
+                shown = closing.get();
+            }
+        }
+        // HTTRANSPARENT: ask the window behind (it has to be on the same
+        // thread, which the desktop is).
+        return shown && PtInRect(&shown->itemRect, point) ? HTTRANSPARENT : HTCLIENT;
+    }
+    if (message == WM_MOUSEACTIVATE) {
+        return MA_NOACTIVATE;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
+}
+
+bool RegisterStageClass() {
+    WNDCLASSEXW windowClass = {};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.lpfnWndProc = StageWindowProc;
+    windowClass.hInstance = g_module;
+    windowClass.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    windowClass.lpszClassName = g_stageClassName.c_str();
+    return RegisterClassExW(&windowClass) != 0;
+}
+
 // Creates the stage, covering the icon, its label and the popup. Not shown yet.
 bool OpenStage() {
     CloseStage(g_popup);
@@ -7262,12 +7762,10 @@ bool OpenStage() {
     g_popup.outlineShade = 117;  // #757575.
     g_popup.outlineStrength = g_popup.dark ? 0.64f : 0.4f;
 
-    // A plain built-in window class will do, as it only shows a picture.
-    // SS_NOTIFY makes it catch clicks, so they don't reach the desktop.
     g_popup.stage = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"Static", L"",
-        WS_POPUP | SS_NOTIFY, area.left, area.top, width, height, nullptr, nullptr, g_module,
-        nullptr);
+        WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+        g_stageClassName.c_str(), L"", WS_POPUP, area.left, area.top, width, height, nullptr,
+        nullptr, g_module, nullptr);
     if (!g_popup.stage) {
         Wh_Log(L"Couldn't create the animation window (error %u)", (unsigned)GetLastError());
         CloseStage(g_popup);
@@ -7372,50 +7870,56 @@ bool StepStage(StageState& a) {
         return false;
     }
 
+    // Move along by the time since the last step. (Not all of it if that was
+    // very long, say because the PC is busy starting a game: better a little
+    // late than a jump.)
     bool opening = a.animation == 1;
-    int duration = OpenCloseMilliseconds(opening);
-    float time = std::clamp((float)((PreciseMilliseconds() - a.animationStart) / duration),
-                            0.0f, 1.0f);
+    double now = PreciseMilliseconds();
+    float moved = (float)(std::clamp(now - a.lastStep, 0.0, 50.0) / OpenCloseMilliseconds(opening));
+    a.lastStep = now;
+    a.phase = std::clamp(a.phase + (opening ? moved : -moved), 0.0f, 1.0f);
 
     // "Easing" curves, so the motion doesn't start and stop abruptly:
     // opening starts fast and slows down as it settles; closing speeds up,
-    // then slows down as it lands on the icon.
-    float progress = opening ? 1 - std::pow(1 - time, 3.0f) : time * time * (3 - 2 * time);
-
-    a.currentRect =
-        opening ? BlendRects(a.iconRect, a.fullRect, progress)
-                : BlendRects(a.closeFromRect, a.iconRect, progress);
-    a.visibility = opening ? progress : a.closeFrom * (1 - progress);
-
-    // The label and highlight fade out over most of the opening. When closing
-    // they come back towards the end, as the popup arrives.
+    // then slows down as it lands on the icon. Everything shown depends only
+    // on the phase and the curve, and turning around keeps the curve. So it
+    // goes back exactly the way it came.
     auto smooth = [](float t) {
         t = std::clamp(t, 0.0f, 1.0f);
         return t * t * (3 - 2 * t);
     };
-    a.labelOpacity =
-        opening ? 1 - smooth(time / 0.85f)
-                : a.labelFrom + (1 - a.labelFrom) * smooth((time - 0.35f) / 0.65f);
+    a.visibility = a.openingCurve ? 1 - std::pow(1 - a.phase, 3.0f) : smooth(a.phase);
+    a.currentRect = BlendRects(a.iconRect, a.fullRect, a.visibility);
+
+    // The label fades out over most of the opening. When closing it comes back
+    // towards the end, as the popup arrives.
+    a.labelOpacity = a.openingCurve ? 1 - smooth(a.phase / 0.85f)
+                                    : smooth((0.65f - a.phase) / 0.65f);
     DrawStage(a);
 
-    if (time < 1) {
+    if (opening ? a.phase < 1 : a.phase > 0) {
         return false;
     }
     if (opening) {
+        // The real popup appears behind the stage, which then fades out, so
+        // any small difference between the two is never seen as a jump. Clicks
+        // go straight through to the popup meanwhile. (It's painted first, as
+        // it can still show a highlight from before it was closing.)
+        HWND window = g_popupWindow;
+        if (window) {
+            InvalidateRect(window, nullptr, FALSE);
+            UpdateWindow(window);
+        }
         a.animation = 0;
         a.visibility = 1;
         a.snapshot.reset();
-        // The real popup appears behind the stage, which then fades out, so
-        // any small difference between the two is never seen as a jump. Clicks
-        // go straight through to the popup meanwhile.
-        if (HWND window = g_popupWindow) {
+        if (window) {
             SetCloaked(window, false);
         }
     } else {
         // The last frame looks like the icon. Put the real one back under it
         // before it goes, so there's no blink in between. The stage then
-        // fades out over it too, as the real one may have a different
-        // highlight by now.
+        // fades out over it too, as the two can differ slightly.
         RestoreOpenIcon(a.hiddenIconId);
         if (a.labelPixels.empty()) {
             return true;
@@ -7425,34 +7929,92 @@ bool StepStage(StageState& a) {
     return false;
 }
 
-// Groups that are still closing while another one opens.
-std::vector<std::unique_ptr<StageState>> g_closingStages;
-
 // All animations move together, once per frame of the screen. The steps are
-// driven by a message the desktop window sends itself (g_msgAnimate, handled
-// in DefViewSubclassProc), as the desktop is there however many popups come
-// and go. Only one such message is ever waiting.
-bool g_frameQueued = false;
+// driven by a message to the desktop window (g_msgAnimate, handled in
+// DefViewSubclassProc), as the desktop is there however many popups come and go.
+//
+// The waiting for the screen's next frame happens on a small thread of its own,
+// which then posts the message. Windows handles posted messages before the mouse
+// and keyboard. So if the desktop's thread did the waiting, and posted itself
+// the next message straight away, it would always have one, and clicks would go
+// unnoticed until the animation ends. This way it's free in between.
+//
+// Only one frame is ever asked for at a time (g_frameQueued).
+std::atomic<bool> g_frameQueued{false};
 bool g_rememberLook = false;  // Take a picture of the popup at the next frame.
+
+HANDLE g_frameThread = nullptr;
+HANDLE g_frameStopEvent = nullptr;
+HANDLE g_frameWantedEvent = nullptr;
+
+DWORD WINAPI FrameThread(LPVOID) {
+    HANDLE events[] = {g_frameStopEvent, g_frameWantedEvent};
+    while (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
+        if (FAILED(DwmFlush())) {  // Waits for the screen's next frame.
+            Sleep(10);
+        }
+        HWND desktopWindow = g_desktopDefView;
+        if (!desktopWindow || !PostMessageW(desktopWindow, g_msgAnimate, 0, 0)) {
+            g_frameQueued = false;
+        }
+    }
+    return 0;
+}
+
+void StartFrameThread() {
+    if (g_frameThread) {
+        return;  // Already running.
+    }
+    g_frameStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_frameWantedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (g_frameStopEvent && g_frameWantedEvent) {
+        g_frameThread = CreateThread(nullptr, 0, FrameThread, nullptr, 0, nullptr);
+    }
+    if (!g_frameThread) {
+        Wh_Log(L"Couldn't start the animation thread, so there are no animations");
+    }
+}
+
+void StopFrameThread() {
+    if (g_frameThread) {
+        SetEvent(g_frameStopEvent);
+        WaitForSingleObject(g_frameThread, INFINITE);
+        CloseHandle(g_frameThread);
+        g_frameThread = nullptr;
+    }
+    for (HANDLE* event : {&g_frameStopEvent, &g_frameWantedEvent}) {
+        if (*event) {
+            CloseHandle(*event);
+            *event = nullptr;
+        }
+    }
+}
+
+bool AnimationsOn() {
+    return g_settings.animatePopup && g_frameThread;
+}
 
 bool IsPopupAnimating() {
     return g_popupWindow && (g_popup.animation || g_popup.stageFadeStart);
 }
 
 void QueueFrame() {
-    if (!g_frameQueued &&
-        (IsPopupAnimating() || !g_closingStages.empty() || g_rememberLook)) {
-        g_frameQueued = PostMessageW(g_desktopDefView, g_msgAnimate, 0, 0);
+    if (g_frameThread && !g_frameQueued &&
+        (IsPopupAnimating() || !g_closingStages.empty() || g_rememberLook ||
+         g_quietIcon.deselect)) {
+        g_frameQueued = true;
+        SetEvent(g_frameWantedEvent);
     }
 }
 
 void AnimateFrame() {
     g_frameQueued = false;
-    if (!IsPopupAnimating() && g_closingStages.empty() && !g_rememberLook) {
-        return;
-    }
-    if (FAILED(DwmFlush())) {  // Waits for the screen's next frame.
-        Sleep(10);
+    if (g_quietIcon.deselect) {
+        g_quietIcon.deselect = false;
+        HWND list = g_desktopList;
+        if (list && g_quietIcon.index >= 0) {
+            ClearIconHighlight(list, g_quietIcon.index, true);
+        }
     }
     if (g_rememberLook && g_closingStages.empty()) {
         g_rememberLook = false;
@@ -7497,13 +8059,11 @@ bool FinishClosingStages(const std::wstring* path) {
     return any;
 }
 
+// Starts moving towards open (1) or closed (2), from wherever it is.
 void StartOpenClose(int animation) {
     g_popup.animation = animation;
     g_popup.stageFadeStart = 0;
-    g_popup.closeFrom = g_popup.visibility;
-    g_popup.closeFromRect = g_popup.currentRect;
-    g_popup.labelFrom = g_popup.labelOpacity;
-    g_popup.animationStart = PreciseMilliseconds();
+    g_popup.lastStep = PreciseMilliseconds();
     StepStage(g_popup);
     QueueFrame();
 }
@@ -7519,17 +8079,20 @@ void ClosePopupAnimated(HWND window) {
     if (GetCapture() == window) {
         ReleaseCapture();
     }
-    if (!g_settings.animatePopup || !IsWindowVisible(window)) {
+    if (!AnimationsOn() || !IsWindowVisible(window)) {
         DestroyWindow(window);
         return;
     }
-    // If it's still opening, carry on from wherever it's got to. Otherwise
-    // set up the stage, and have it take the popup's place.
+    // If it's still opening, it turns around from wherever it's got to.
+    // Otherwise set up the stage, and have it take the popup's place.
     if (!g_popup.animation) {
         auto picture = g_popup.glass ? TakePopupPicture(window) : nullptr;
         GetWindowRect(window, &g_popup.fullRect);
         g_popup.currentRect = g_popup.fullRect;
+        g_popup.phase = 1;
+        g_popup.openingCurve = false;
         g_popup.visibility = 1;
+        g_popup.labelOpacity = 0;
         g_popup.hovered = -1;
         g_popup.titleHovered = g_popup.gearHovered = g_popup.openHovered = false;
         g_popup.scrollHovered = false;
@@ -7547,6 +8110,53 @@ void ClosePopupAnimated(HWND window) {
         SetCloaked(window, true);
     }
     StartOpenClose(2);
+}
+
+// The opposite: the popup is closing, and you clicked its group again. It turns
+// around from wherever it's got to, and opens again. (`list` and `index` are the
+// group's icon.)
+void ReopenPopup(HWND list, int index) {
+    HWND window = g_popupWindow;
+    bool landed = g_popup.stageFadeStart != 0;
+    if (landed) {
+        // It had just finished: the icon is back, and the stage is fading out
+        // over it. Start from there.
+        SetWindowLongPtrW(g_popup.stage, GWL_EXSTYLE,
+                          GetWindowLongPtrW(g_popup.stage, GWL_EXSTYLE) & ~WS_EX_TRANSPARENT);
+        g_popup.phase = 0;
+        g_popup.openingCurve = true;
+    }
+    g_popup.hoverOpened = false;
+    g_popup.closeOnLeave = false;
+    g_popup.leftTime = 0;
+    g_popup.openedTime = GetTickCount64();
+    StartOpenClose(1);
+    if (landed && g_settings.hideOpenIcon) {
+        g_popup.hiddenIconId = HideOpenIcon(list, index, g_popup.title);
+    }
+    SetForegroundWindow(window);
+}
+
+// Closes the popup before a right-click command runs. The command can keep this
+// thread busy, so the animation plays to its end first (it's short). The window
+// itself is only hidden: whoever calls this destroys it afterwards.
+void ClosePopupBeforeCommand(HWND window) {
+    if (AnimationsOn()) {
+        ClosePopupAnimated(window);
+        if (g_popupWindow != window) {
+            return;  // It couldn't be animated, so it's gone already.
+        }
+        while (!g_popup.stageFadeStart && !StepStage(g_popup)) {
+            if (FAILED(DwmFlush())) {
+                Sleep(10);
+            }
+        }
+        CloseStage(g_popup);
+        g_popup.animation = 0;
+    }
+    CloseSettingsPanel();
+    ShowWindow(window, SW_HIDE);
+    RestoreOpenIcon(g_popup.hiddenIconId);
 }
 
 // Makes way for another group's popup: this one starts closing (if it wasn't
@@ -7851,6 +8461,9 @@ LRESULT CALLBACK PopupWindowProc(HWND window, UINT message, WPARAM wParam,
             return 0;
 
         case WM_KEYDOWN:
+            if (g_popup.animation == 2) {
+                return 0;  // Already closing.
+            }
             if (wParam == VK_ESCAPE && g_popup.reordering) {
                 // Esc while rearranging puts the app back where it was.
                 FinishReorder(window, false);
@@ -7868,6 +8481,18 @@ LRESULT CALLBACK PopupWindowProc(HWND window, UINT message, WPARAM wParam,
 
         case kMsgFinishRename:
             FinishRename(window, wParam != 0, true);
+            return 0;
+
+        case kMsgIconFetched:
+            if (TakeFetchedIcons()) {
+                if (g_popup.snapshot) {
+                    // It's opening or closing: put the icon in the picture too.
+                    g_popup.snapshot = std::make_shared<IconCanvas>(RenderPopup());
+                    g_popup.snapshotHash = HashPixels(g_popup.snapshot->Pixels());
+                    g_popup.look.reset();
+                }
+                InvalidateRect(window, nullptr, FALSE);
+            }
             return 0;
 
         case WM_CLOSE:
@@ -8170,7 +8795,7 @@ void ApplyPopupSettings(HWND window) {
 // (which would make the popup close itself, as if you'd clicked away).
 //
 // Everything in it (the switches, buttons and text) is drawn on a canvas,
-// like the popup. To work out what's where, BuildPanelLayout lists every
+// like the popup. To work out what's where, CurrentPanelLayout lists every
 // piece with its position. The same list is used for drawing and for
 // working out what the mouse is over, so the two always agree.
 
@@ -8219,7 +8844,33 @@ struct {
     float opacity = 1;
     RECT finalRect = {};
     int slideDirection = 1;   // +1: slides out to the right; -1: to the left.
+
+    // What's in it, remembered, as the group's settings are read from disk and
+    // measuring text takes a while, and it's needed whenever the mouse moves.
+    // Cleared by ForgetPanelContents when something changes.
+    bool settingsRead = false;
+    bool hasOwn[kGroupSettingCount] = {};  // Does the group have its own value...
+    int ownValue[kGroupSettingCount] = {};  // ...and what is it?
+    std::unique_ptr<PanelLayout> layout;
 } g_panel;
+
+void ForgetPanelContents() {
+    g_panel.settingsRead = false;
+    g_panel.layout.reset();
+}
+
+// Like GetGroupOwnSetting, for the group that's open.
+bool GetPanelOwnSetting(GroupSettingId id, int* value) {
+    if (!g_panel.settingsRead) {
+        for (int i = 0; i < kGroupSettingCount; i++) {
+            g_panel.hasOwn[i] = GetGroupOwnSetting(g_popup.folderPath, (GroupSettingId)i,
+                                                   &g_panel.ownValue[i]);
+        }
+        g_panel.settingsRead = true;
+    }
+    *value = g_panel.ownValue[id];
+    return g_panel.hasOwn[id];
+}
 
 bool IsSettingsPanelOpen() {
     return g_panel.window != nullptr;
@@ -8231,6 +8882,7 @@ HWND SettingsPanelWindow() {
 
 // Redraws the panel (if it's open), e.g. after a setting changed elsewhere.
 void RefreshSettingsPanel() {
+    ForgetPanelContents();
     if (g_panel.window) {
         InvalidateRect(g_panel.window, nullptr, FALSE);
     }
@@ -8274,13 +8926,14 @@ int PanelValue(PanelAction action) {
         return g_panel.allGroups ? 1 : 0;
     }
     GroupSettingId id = SettingForAction(action);
-    return g_panel.allGroups ? GetAllGroupsSetting(id) : GetGroupSetting(g_popup.folderPath, id);
+    int value;
+    return !g_panel.allGroups && GetPanelOwnSetting(id, &value) ? value : GetAllGroupsSetting(id);
 }
 
 bool GroupHasAnyOwnSettings() {
     for (int id = 0; id < kGroupSettingCount; id++) {
         int value;
-        if (GetGroupOwnSetting(g_popup.folderPath, (GroupSettingId)id, &value)) {
+        if (GetPanelOwnSetting((GroupSettingId)id, &value)) {
             return true;
         }
     }
@@ -8314,7 +8967,7 @@ int TextWidth(HFONT font, const std::wstring& text) {
 
 // Lays the panel out at `width`. Sets `neededWidth` to the width everything
 // would need to fit without being cut short: in some languages the words
-// are longer, so BuildPanelLayout widens the panel to match.
+// are longer, so CurrentPanelLayout widens the panel to match.
 PanelLayout BuildPanelLayoutAt(int width, int* neededWidth) {
     PanelLayout layout;
     int padding = Px(16);
@@ -8473,13 +9126,16 @@ PanelLayout BuildPanelLayoutAt(int width, int* neededWidth) {
 
 // The panel is 320 wide (at 100% scaling), or wider if its text needs it,
 // up to 520.
-PanelLayout BuildPanelLayout() {
-    int needed = 0;
-    PanelLayout layout = BuildPanelLayoutAt(Px(320), &needed);
-    if (needed > Px(320)) {
-        layout = BuildPanelLayoutAt(std::min(needed, Px(520)), &needed);
+const PanelLayout& CurrentPanelLayout() {
+    if (!g_panel.layout) {
+        int needed = 0;
+        PanelLayout layout = BuildPanelLayoutAt(Px(320), &needed);
+        if (needed > Px(320)) {
+            layout = BuildPanelLayoutAt(std::min(needed, Px(520)), &needed);
+        }
+        g_panel.layout = std::make_unique<PanelLayout>(std::move(layout));
     }
-    return layout;
+    return *g_panel.layout;
 }
 
 // A Windows 11-style on/off switch: a pill with a round knob.
@@ -8555,7 +9211,7 @@ void PaintPanel(HWND window, HDC screen) {
         return;
     }
     PopupColors colors = GetPopupColors();
-    PanelLayout layout = BuildPanelLayout();
+    const PanelLayout& layout = CurrentPanelLayout();
     IconCanvas canvas(client.right, client.bottom);
     if (!g_panel.glass) {
         canvas.FillAll(colors.background);
@@ -8577,7 +9233,7 @@ void PaintPanel(HWND window, HDC screen) {
         // A small dot beside settings this group has its own value for.
         int ownValue;
         if (!g_panel.allGroups && text.settingId >= 0 &&
-            GetGroupOwnSetting(g_popup.folderPath, (GroupSettingId)text.settingId, &ownValue)) {
+            GetPanelOwnSetting((GroupSettingId)text.settingId, &ownValue)) {
             float centerX = (float)text.rect.left - Px(8);
             float centerY = (text.rect.top + text.rect.bottom) / 2.0f;
             float dot = (float)Px(3);
@@ -8699,7 +9355,8 @@ void PositionSettingsPanel() {
     if (!g_panel.window) {
         return;
     }
-    PanelLayout layout = BuildPanelLayout();
+    ForgetPanelContents();
+    const PanelLayout& layout = CurrentPanelLayout();
     g_panel.finalRect = ComputePanelRect(layout.size);
     SetWindowPos(g_panel.window, nullptr, g_panel.finalRect.left, g_panel.finalRect.top,
                  layout.size.cx, layout.size.cy, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -8808,13 +9465,11 @@ void ActivatePanelControl(const PanelControl& control) {
             break;
         }
     }
-    if (g_panel.window) {
-        InvalidateRect(g_panel.window, nullptr, FALSE);
-    }
+    RefreshSettingsPanel();
 }
 
 int PanelHitTest(POINT point) {
-    PanelLayout layout = BuildPanelLayout();
+    const PanelLayout& layout = CurrentPanelLayout();
     for (int i = 0; i < (int)layout.controls.size(); i++) {
         if (PtInRect(&layout.controls[i].rect, point)) {
             return i;
@@ -8896,8 +9551,9 @@ LRESULT CALLBACK PanelWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
             }
             // Same rule as the popup: press and release on the same control.
             if (index >= 0 && index == pressed) {
-                PanelLayout layout = BuildPanelLayout();
-                ActivatePanelControl(layout.controls[index]);
+                // (A copy, as the layout is made anew when a setting changes.)
+                PanelControl control = CurrentPanelLayout().controls[index];
+                ActivatePanelControl(control);
             }
             return 0;
         }
@@ -8944,7 +9600,8 @@ void OpenSettingsPanel(HWND popup) {
     g_panel.hovered = -1;
     g_panel.pressed = -1;
 
-    PanelLayout layout = BuildPanelLayout();
+    ForgetPanelContents();
+    const PanelLayout& layout = CurrentPanelLayout();
     g_panel.finalRect = ComputePanelRect(layout.size);
     RECT start = g_panel.finalRect;
 
@@ -9094,19 +9751,24 @@ void ShowGroupPopup(const std::wstring& folderPath, const std::wstring& title,
     // draws it but doesn't show it). The animation plays on the stage (see
     // "Opening and closing animation"), which starts out looking like the icon.
     SetCloaked(window, true);
+    WaitForVisibleIcons(400);
     bool animate = false;
-    if (g_settings.animatePopup) {
+    if (AnimationsOn()) {
         PrepareAnimation();
+        // The pictures of the screen are about to be taken. Let the click's
+        // highlight (see QuietIcon) and any previous popup leave it first.
+        UpdateWindow(list);
+        DwmFlush();
         if (replacing) {
-            DwmFlush();  // Let the previous popup leave the screen first.
+            DwmFlush();
         }
-        UpdateWindow(list);  // So the click's highlight is in the picture.
         CaptureLabel();
         CaptureBackdrop();
         animate = OpenStage();
         FindRememberedLook();
         g_popup.animation = animate ? 1 : 0;
-        g_popup.animationStart = PreciseMilliseconds();
+        g_popup.phase = 0;
+        g_popup.openingCurve = true;
         g_popup.currentRect = g_popup.iconRect;
         g_popup.visibility = animate ? 0.0f : 1.0f;
     }
@@ -9143,7 +9805,7 @@ void ShowGroupPopup(const std::wstring& folderPath, const std::wstring& title,
     // they were, instead of skipping ahead.
     double waited = PreciseMilliseconds() - startedAt;
     for (const auto& closing : g_closingStages) {
-        closing->animationStart += waited;
+        closing->lastStep += waited;
         if (closing->stageFadeStart) {
             closing->stageFadeStart += waited;
         }
@@ -9174,6 +9836,29 @@ void ShowGroupPopup(const std::wstring& folderPath, const std::wstring& title,
 // Hover: the mouse rested on the icon (with "Open groups with: hovering").
 enum class OpenReason { Click, Activate, Hover };
 
+// The press of the mouse button (or key) that a click comes from. One press can
+// lead to more than one notification, and pressing on the desktop already closes
+// an open popup, as it loses the focus. So each press notes how things were
+// before it, which tells what the click is meant to do: close the group that was
+// open, or open the one that wasn't, even if it was still closing. (Noted by
+// DesktopListSubclassProc. Desktop's thread only.)
+struct {
+    bool known = false;     // False until the first press.
+    bool byMouse = false;
+    bool handled = false;   // It's opened or closed a group.
+    std::wstring openPath;  // The group that was open (or opening), or "".
+} g_press;
+
+void NotePress(bool byMouse) {
+    g_press.known = true;
+    g_press.byMouse = byMouse;
+    g_press.handled = false;
+    g_press.openPath.clear();
+    if (g_popupWindow && g_popup.animation != 2) {
+        g_press.openPath = g_popup.folderPath;
+    }
+}
+
 bool TryOpenGroup(HWND list, int index, OpenReason reason) {
     bool isClick = reason == OpenReason::Click;
     if (index < 0) {
@@ -9185,8 +9870,9 @@ bool TryOpenGroup(HWND list, int index, OpenReason reason) {
     if (index < 0) {
         return false;
     }
-    if (reason != OpenReason::Hover && GetSelectedIcons(list).size() != 1) {
-        return false;  // Several icons opened at once: leave it.
+    if (reason != OpenReason::Hover && GetSelectedIcons(list).size() > 1) {
+        return false;  // Several icons opened at once: leave it. (None is fine:
+                       // see QuietIcon.)
     }
 
     // Groups, and with "Open other desktop folders" turned on, any folder.
@@ -9201,37 +9887,50 @@ bool TryOpenGroup(HWND list, int index, OpenReason reason) {
         return false;
     }
 
-    ULONGLONG now = GetTickCount64();
     HWND openPopup = g_popupWindow;
-    if (reason == OpenReason::Hover && openPopup && !g_popup.closeOnLeave) {
-        return false;  // A popup you clicked open stays until you're done.
-    }
-    if (openPopup && g_popup.folderPath == item.path) {
-        if (reason == OpenReason::Hover) {
-            return true;  // Already showing.
+    if (reason == OpenReason::Hover) {
+        if (openPopup && (!g_popup.closeOnLeave || g_popup.folderPath == item.path)) {
+            // A popup you clicked open stays until you're done; and there's
+            // nothing to do if it's this group's.
+            return g_popup.folderPath == item.path;
         }
-        if (isClick && g_popup.closeOnLeave) {
-            // It opened by hovering; clicking the group makes it stay.
-            g_popup.closeOnLeave = false;
-            SetForegroundWindow(openPopup);
+        if (item.path == g_lastClosedGroup && GetTickCount64() - g_lastClosedTime < 300) {
+            return true;  // You've only just closed it.
+        }
+    } else {
+        // One press opens or closes a group once, however many notifications
+        // it leads to. (Windows can send both NM_CLICK and LVN_ITEMACTIVATE.)
+        if (g_press.handled) {
             return true;
         }
-        // This group's popup is already open. If it only just opened, this is
-        // the same click arriving a second time (Windows can send both
-        // NM_CLICK and LVN_ITEMACTIVATE for one click), so do nothing.
-        // Otherwise it's a fresh click on the group: close the popup, like
-        // clicking a Start menu folder again.
-        if (now - g_popup.openedTime >= GetDoubleClickTime() && isClick) {
-            PostMessageW(openPopup, WM_CLOSE, 0, 0);  // Shrinks back into the icon.
+        g_press.handled = g_press.known;
+        bool singleClick = g_settings.openWithSingleClick;
+        bool wasOpen = g_press.known && g_press.openPath == item.path;
+
+        if (openPopup && g_popup.folderPath == item.path) {
+            QuietIcon(list, index, g_press.byMouse);
+            if (g_popup.animation == 2) {
+                // Closing. If this very press started that, it's what you
+                // wanted. If it was closing already, you want it back.
+                if (singleClick && g_press.known && !wasOpen) {
+                    ReopenPopup(list, index);
+                }
+            } else if (isClick && g_popup.closeOnLeave) {
+                // It opened by hovering; clicking the group makes it stay.
+                g_popup.closeOnLeave = false;
+                SetForegroundWindow(openPopup);
+            } else if (singleClick) {
+                ClosePopupAnimated(openPopup);
+            }
+            return true;
         }
-        return true;
+        if (singleClick && wasOpen) {
+            // This press closed it, with no animation. Leave it closed.
+            QuietIcon(list, index, g_press.byMouse);
+            return true;
+        }
     }
-    if (reason != OpenReason::Activate && item.path == g_lastClosedGroup &&
-        now - g_lastClosedTime < 300) {
-        // Clicking the desktop closed this group's popup a moment ago, and
-        // this is that same click. Leave it closed.
-        return true;
-    }
+    QuietIcon(list, index, reason != OpenReason::Hover && g_press.byMouse);
 
     // Where's the group on screen? The popup opens beside it, and grows out
     // of its icon. LVIR_ICON asks for just the icon; LVIR_BOUNDS for the icon
@@ -9281,6 +9980,12 @@ constexpr UINT_PTR kHoverOpenTimer = 0x5DA7;
 LRESULT CALLBACK DesktopListSubclassProc(HWND list, UINT message, WPARAM wParam,
                                          LPARAM lParam, DWORD_PTR) {
     BusyScope busy;
+    if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+        NotePress(true);
+    } else if (message == WM_KEYDOWN) {
+        NotePress(false);
+    }
+
     if (message == WM_MOUSEMOVE && g_settings.openWithHover) {
         int index = -1;
         if (!(wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) {
@@ -9316,8 +10021,27 @@ LRESULT CALLBACK DesktopListSubclassProc(HWND list, UINT message, WPARAM wParam,
         }
         return 0;
     }
-    return DefSubclassProc(list, message, wParam, lParam);
+    LRESULT result = DefSubclassProc(list, message, wParam, lParam);
+
+    // Keep the "mouse is over it" square off the group you just clicked, until
+    // the mouse leaves it (see QuietIcon).
+    if (message == WM_MOUSEMOVE && g_quietIcon.index >= 0) {
+        LVHITTESTINFO hit = {};
+        hit.pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        int index = (int)SendMessageW(list, LVM_HITTEST, 0, (LPARAM)&hit);
+        if (index == g_quietIcon.index) {
+            ClearIconHighlight(list, index, false);
+        } else {
+            g_quietIcon.index = -1;
+            g_quietIcon.deselect = false;
+        }
+    } else if (message == WM_MOUSELEAVE && !g_quietIcon.deselect) {
+        g_quietIcon.index = -1;
+    }
+    return result;
 }
+
+HANDLE g_desktopLostEvent = nullptr;  // The desktop's windows went away.
 
 LRESULT CALLBACK DefViewSubclassProc(HWND window, UINT message, WPARAM wParam,
                                      LPARAM lParam, DWORD_PTR) {
@@ -9340,6 +10064,23 @@ LRESULT CALLBACK DefViewSubclassProc(HWND window, UINT message, WPARAM wParam,
     if (message == g_msgAnimate && message) {
         AnimateFrame();
         return 0;
+    }
+    if (message == WM_DESTROY) {
+        // Explorer sometimes replaces the desktop's windows. Close everything
+        // of ours, and have the worker thread look for the new ones.
+        FinishClosingStages(nullptr);
+        if (HWND popup = g_popupWindow) {
+            SendMessageW(popup, kMsgCloseNow, 0, 0);
+        }
+        g_hiddenIcons.clear();
+        g_placements.clear();
+        g_quietIcon = {};
+        g_hoverIcon = -1;
+        g_frameQueued = false;
+        g_desktopList = nullptr;
+        g_desktopDefView = nullptr;
+        SetEvent(g_desktopLostEvent);
+        return DefSubclassProc(window, message, wParam, lParam);
     }
     if (message == g_msgStopPlacing && message) {
         FinishClosingStages(nullptr);
@@ -9379,8 +10120,9 @@ LRESULT CALLBACK DefViewSubclassProc(HWND window, UINT message, WPARAM wParam,
 
             NMITEMACTIVATE* details = (NMITEMACTIVATE*)lParam;
 
-            if (header->code == NM_CLICK && g_settings.openWithSingleClick &&
-                details->iItem >= 0) {
+            // (When you click fast, every other click arrives as a double-click.)
+            if ((header->code == NM_CLICK || header->code == NM_DBLCLK) &&
+                g_settings.openWithSingleClick && details->iItem >= 0) {
                 // Ctrl/Shift/Alt+click are for selecting, so leave those alone.
                 bool modifierHeld = details->uKeyFlags &
                                     (LVKF_CONTROL | LVKF_SHIFT | LVKF_ALT);
@@ -9502,14 +10244,15 @@ void ForgetDeletedGroups() {
     }
 }
 
-//
 // When Windows starts, Windhawk loads the mod before the desktop exists, so we
 // keep checking every half second for up to a minute.
 
 HANDLE g_stopEvent = nullptr;     // Signalled when the mod is being unloaded.
 HANDLE g_workerThread = nullptr;
 
-DWORD WINAPI WorkerThread(LPVOID) {
+// Looks for the desktop, and sets everything up once it's there. Returns false
+// if there's nothing more to do.
+bool FindAndWatchDesktop() {
     const int maxAttempts = 120;  // 120 x 500 ms = 1 minute
     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
         // Only explain failures on the last attempt, so the log isn't flooded.
@@ -9519,46 +10262,69 @@ DWORD WINAPI WorkerThread(LPVOID) {
         switch (FindDesktopListView(&list, lastAttempt)) {
             case SearchResult::Found: {
                 // Only the explorer.exe that owns the desktop gets here, so
-                // only one copy of the mod does this.
-                RecoverUnfinishedGroup();
-                ForgetDeletedGroups();
+                // only one copy of the mod does this. And only once: the worker
+                // also starts again when a setting changes, and a group could
+                // be in the middle of being made then.
+                static bool tidiedUp = false;
+                if (!tidiedUp) {
+                    tidiedUp = true;
+                    RecoverUnfinishedGroup();
+                    ForgetDeletedGroups();
+                }
+                StartFrameThread();
                 g_desktopList = list;
                 LogDesktopIcons(list);
 
-                // Start watching DefView for double-clicks. The window belongs
-                // to another thread, which is why we need Windhawk's
+                // Start watching DefView for clicks. The window belongs to
+                // another thread, which is why we need Windhawk's
                 // "FromAnyThread" version of SetWindowSubclass.
                 HWND defView = GetParent(list);
                 if (WindhawkUtils::SetWindowSubclassFromAnyThread(
                         defView, DefViewSubclassProc, 0)) {
                     g_desktopDefView = defView;
+                    // And the icon list itself, for the presses that clicks
+                    // come from, and for opening groups by hovering.
+                    if (!WindhawkUtils::SetWindowSubclassFromAnyThread(
+                            list, DesktopListSubclassProc, 0)) {
+                        Wh_Log(L"Couldn't watch the desktop's icon list");
+                    }
                 } else {
-                    Wh_Log(L"Couldn't watch the desktop for double-clicks");
-                }
-                // And the icon list itself, for opening groups by hovering.
-                if (!WindhawkUtils::SetWindowSubclassFromAnyThread(
-                        list, DesktopListSubclassProc, 0)) {
-                    Wh_Log(L"Couldn't watch the desktop for hovering");
+                    Wh_Log(L"Couldn't watch the desktop for clicks");
                 }
 
-                // Start keeping group icons up to date. Only the explorer.exe
-                // that owns the desktop gets here, so only one copy runs.
+                // Start keeping group icons up to date.
                 StartGroupWatcher();
-                return 0;
+                return true;
             }
             case SearchResult::NotThisProcess:
-                return 0;
+                return false;
             case SearchResult::NotYet:
                 break;  // Keep trying.
         }
 
         // Wait 500 ms, but wake up immediately if the mod is being unloaded.
         if (WaitForSingleObject(g_stopEvent, 500) == WAIT_OBJECT_0) {
-            return 0;
+            return false;
         }
     }
 
     Wh_Log(L"Gave up looking for the desktop after 1 minute");
+    return false;
+}
+
+DWORD WINAPI WorkerThread(LPVOID) {
+    HANDLE events[] = {g_stopEvent, g_desktopLostEvent};
+    while (FindAndWatchDesktop()) {
+        // If Explorer replaces the desktop's windows, look for the new ones.
+        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) {
+            break;
+        }
+        Wh_Log(L"The desktop's windows went away. Looking for the new ones");
+        // (Give the old ones a moment to be gone, so they aren't found again.)
+        if (WaitForSingleObject(g_stopEvent, 1000) == WAIT_OBJECT_0) {
+            break;
+        }
+    }
     return 0;
 }
 
@@ -9579,7 +10345,7 @@ void StopWorker() {
 
 // ---- 12. Windhawk callbacks -------------------------------------------------
 
-// Registers the popup's and settings panel's window classes, once per load.
+// Registers the mod's window classes, once per load.
 // The names get a number that's different every time the mod loads, so a
 // class left behind by an earlier load (whose message handler no longer
 // exists) can never be picked up by mistake.
@@ -9587,7 +10353,9 @@ void RegisterWindowClasses() {
     std::wstring suffix = std::to_wstring(GetTickCount64());
     g_popupClassName = L"DesktopAppGroups_Popup_" + suffix;
     g_panelClassName = L"DesktopAppGroups_Settings_" + suffix;
-    g_windowClassesRegistered = RegisterPopupClass() && RegisterPanelClass();
+    g_stageClassName = L"DesktopAppGroups_Stage_" + suffix;
+    g_windowClassesRegistered =
+        RegisterPopupClass() && RegisterPanelClass() && RegisterStageClass();
     if (!g_windowClassesRegistered) {
         Wh_Log(L"Couldn't register the popup's window classes (error %u)",
                (unsigned)GetLastError());
@@ -9611,7 +10379,8 @@ BOOL Wh_ModInit() {
     RegisterWindowClasses();
 
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!g_stopEvent) {
+    g_desktopLostEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);  // Auto-reset.
+    if (!g_stopEvent || !g_desktopLostEvent) {
         return FALSE;
     }
 
@@ -9689,17 +10458,23 @@ void Wh_ModUninit() {
     if (g_windowClassesRegistered) {
         UnregisterClassW(g_popupClassName.c_str(), g_module);
         UnregisterClassW(g_panelClassName.c_str(), g_module);
+        UnregisterClassW(g_stageClassName.c_str(), g_module);
         g_windowClassesRegistered = false;
     }
 
-    // Stop the watcher last, since the popup can send it requests.
+    // Stop the other threads last, since the popup can send them requests.
+    WaitForLaunches();
+    StopIconThreads();
+    StopFrameThread();
     StopGroupWatcher();
 
     // Nothing's drawing text any more.
     ReleaseTextFactories();
 
-    if (g_stopEvent) {
-        CloseHandle(g_stopEvent);
-        g_stopEvent = nullptr;
+    for (HANDLE* event : {&g_stopEvent, &g_desktopLostEvent}) {
+        if (*event) {
+            CloseHandle(*event);
+            *event = nullptr;
+        }
     }
 }
