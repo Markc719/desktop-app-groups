@@ -46,7 +46,8 @@ can open in the same popup too.
 ## Features
 
 - **Make a group:** drag an app onto another app, hold it there for a
-  moment, and let go. The new group appears in that spot, and its icon
+  moment, and let go. A highlighted tile around the icon shows when letting
+  go will make a group. The new group appears in that spot, and its icon
   shows a preview of the first four apps inside.
 - **Open a group:** click it, or with the hover option, just rest the mouse
   on it. A popup opens beside it with a blurred background, growing out of
@@ -1926,6 +1927,32 @@ int GetIconUnderCursor(HWND list) {
         return (int)index;
     }
     return -1;
+}
+
+// Where an icon's picture is on screen.
+RECT IconPictureRect(HWND list, int index) {
+    // LVIR_ICON asks for just the icon, without its label.
+    RECT rect = {};
+    rect.left = LVIR_ICON;
+    SendToList(list, LVM_GETITEMRECT, index, (LPARAM)&rect);
+    MapWindowPoints(list, nullptr, (POINT*)&rect, 2);
+
+    // That area is wider than the picture itself. Narrow it to the picture (a
+    // square in the middle).
+    int areaWidth = rect.right - rect.left, areaHeight = rect.bottom - rect.top;
+    int side = std::min(areaWidth, areaHeight);
+    LRESULT imageList = 0;
+    int imageWidth = 0, imageHeight = 0;
+    if (SendToList(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0, &imageList) && imageList &&
+        ImageList_GetIconSize((HIMAGELIST)imageList, &imageWidth, &imageHeight) &&
+        imageWidth >= side / 2 && imageWidth <= side) {
+        side = imageWidth;
+    }
+    rect.left += (areaWidth - side) / 2;
+    rect.top += (areaHeight - side) / 2;
+    rect.right = rect.left + side;
+    rect.bottom = rect.top + side;
+    return rect;
 }
 
 void LogDesktopIcons(HWND list) {
@@ -4792,17 +4819,335 @@ void StopGroupWatcher() {
 // answers "cancel" instead of "drop". Windows then does nothing, and we create
 // the group ourselves after the drag ends.
 
+// --- Showing that a group will be made ---
+//
+// While you drag, a rounded tile appears around the icon you're over. With the
+// "hover" option it's faint at first, and lights up once you've waited long
+// enough; with the others it lights up straight away. Lit up means: let go now,
+// and you get a group. A "+ New group" label by the pointer says so too
+// (DropLabel). Windows can have a text of its own there, like "Open with...",
+// which is hidden meanwhile (DropText).
+//
+// The tile is a see-through window of its own that the mouse goes straight
+// through. A timer on it keeps it up to date, as Windows doesn't always ask the
+// drop source anything while the mouse is still.
+
+std::wstring g_dropHintClassName;
+bool g_windowClassesRegistered = false;
+HMODULE g_module = nullptr;  // This mod's DLL, needed to register the classes.
+
+constexpr UINT_PTR kDropHintTimer = 1;
+
+// Shows a picture in a see-through window, with its top-left at `position`.
+void ShowCanvasInWindow(HWND window, const IconCanvas& canvas, POINT position) {
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = canvas.Width();
+    info.bmiHeader.biHeight = -canvas.Height();  // Negative = top row first.
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits) {
+        return;
+    }
+    memcpy(bits, canvas.Pixels().data(), canvas.Pixels().size() * sizeof(Pixel));
+    HDC dc = CreateCompatibleDC(nullptr);
+    HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+    POINT source = {0, 0};
+    SIZE area = {canvas.Width(), canvas.Height()};
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(window, nullptr, &position, &area, dc, &source, 0, &blend, ULW_ALPHA);
+    SelectObject(dc, oldBitmap);
+    DeleteDC(dc);
+    DeleteObject(bitmap);
+}
+
+// In section 9.
+TextMask RenderTextMask(HFONT font, const std::wstring& text, int width, int height, UINT format);
+int TextWidth(HFONT font, const std::wstring& text);
+
+// The "+ New group" label that follows the pointer.
+class DropLabel {
+public:
+    DropLabel() = default;
+    DropLabel(const DropLabel&) = delete;
+    DropLabel& operator=(const DropLabel&) = delete;
+    ~DropLabel() { Remove(); }
+
+    void Remove() {
+        if (m_window) {
+            DestroyWindow(m_window);
+            m_window = nullptr;
+        }
+    }
+
+    // Shows or hides it, and moves it along with the pointer.
+    void Update(bool show) {
+        if (!show) {
+            if (m_window && IsWindowVisible(m_window)) {
+                ShowWindow(m_window, SW_HIDE);
+            }
+            return;
+        }
+        POINT cursor;
+        GetCursorPos(&cursor);
+        HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        if (!m_window && !Create(monitor, cursor)) {
+            return;
+        }
+        // Below and to the right of the pointer, or on the other side if
+        // there's no room there.
+        MONITORINFO info = {};
+        info.cbSize = sizeof(info);
+        GetMonitorInfoW(monitor, &info);
+        int x = cursor.x + m_offset, y = cursor.y + m_offset;
+        if (x + m_size.cx > info.rcMonitor.right) {
+            x = cursor.x - m_offset - m_size.cx;
+        }
+        if (y + m_size.cy > info.rcMonitor.bottom) {
+            y = cursor.y - m_offset - m_size.cy;
+        }
+        bool visible = IsWindowVisible(m_window);
+        SetWindowPos(m_window, HWND_TOPMOST, x, y, 0, 0,
+                     SWP_NOSIZE | SWP_NOACTIVATE | (visible ? SWP_NOZORDER : SWP_SHOWWINDOW));
+    }
+
+private:
+    bool Create(HMONITOR monitor, POINT position) {
+        if (!g_windowClassesRegistered) {
+            return false;
+        }
+        UINT dpi = 96, dpiY = 96;
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpi, &dpiY);
+        auto px = [&](int value) { return MulDiv(value, dpi, 96); };
+        NONCLIENTMETRICSW metrics = {};
+        metrics.cbSize = sizeof(metrics);
+        SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi);
+        HFONT font = CreateFontIndirectW(&metrics.lfMessageFont);
+
+        // Like Windows' own: black on light grey, whatever the theme.
+        std::wstring text = Tr(Text::NewGroup);
+        int plusWidth = px(18), textWidth = TextWidth(font, text) + px(2);
+        m_size = {px(8) + plusWidth + textWidth + px(8), px(26)};
+        m_offset = px(18);
+        IconCanvas canvas(m_size.cx, m_size.cy);
+        canvas.FillRoundedRect(0, 0, (float)m_size.cx, (float)m_size.cy, (float)px(4),
+                               RGB(243, 243, 243), 0.97f, RGB(140, 140, 140), 0.6f,
+                               std::max(1.0f, dpi / 96.0f));
+        UINT format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+        canvas.BlendMask(RenderTextMask(font, L"+", plusWidth, m_size.cy, format), px(8), 0,
+                         RGB(70, 70, 70));
+        canvas.BlendMask(RenderTextMask(font, text, textWidth, m_size.cy, format),
+                         px(8) + plusWidth, 0, RGB(0, 0, 0));
+        DeleteObject(font);
+
+        m_window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+                                       WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                                   g_dropHintClassName.c_str(), L"", WS_POPUP, position.x,
+                                   position.y, m_size.cx, m_size.cy, nullptr, nullptr, g_module,
+                                   nullptr);
+        if (!m_window) {
+            return false;
+        }
+        ShowCanvasInWindow(m_window, canvas, position);
+        return true;
+    }
+
+    HWND m_window = nullptr;
+    SIZE m_size = {};
+    int m_offset = 0;
+};
+
+// The tile.
+class DropHint {
+public:
+    DropHint() = default;
+    DropHint(const DropHint&) = delete;
+    DropHint& operator=(const DropHint&) = delete;
+    ~DropHint() { Remove(); }
+
+    void Remove() {
+        if (m_window) {
+            DestroyWindow(m_window);
+            m_window = nullptr;
+        }
+    }
+
+    // `update` is called about 60 times a second, until this is destroyed.
+    void Create(std::function<void()> update) {
+        if (!g_windowClassesRegistered) {
+            return;
+        }
+        m_update = std::move(update);
+        m_window = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            g_dropHintClassName.c_str(), L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_module,
+            nullptr);
+        if (m_window) {
+            SetWindowLongPtrW(m_window, GWLP_USERDATA, (LONG_PTR)this);
+            SetTimer(m_window, kDropHintTimer, 15, nullptr);
+        }
+    }
+
+    // One step. `icon` is where the icon's picture is; `strength` is how clearly
+    // the tile should show: 0 = not at all, 1 = lit up. It gets there gradually.
+    void Step(const RECT& icon, float strength) {
+        if (!m_window) {
+            return;
+        }
+        if (strength > 0 && !EqualRect(&icon, &m_icon)) {
+            m_icon = icon;  // Another icon: start again there.
+            m_shown = 0;
+        }
+        float before = m_shown;
+        m_shown += (strength - m_shown) * 0.3f;
+        if (std::fabs(strength - m_shown) < 0.02f) {
+            m_shown = strength;
+        }
+        if (m_shown == before) {
+            return;
+        }
+        if (m_shown <= 0) {
+            ShowWindow(m_window, SW_HIDE);
+            return;
+        }
+        Draw();
+        if (!IsWindowVisible(m_window)) {
+            // Above the desktop, but below the picture of what you're dragging.
+            SetWindowPos(m_window, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+
+    static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+        BusyScope busy;
+        if (message == WM_NCHITTEST) {
+            return HTTRANSPARENT;
+        }
+        if (message == WM_TIMER && wParam == kDropHintTimer) {
+            auto* hint = (DropHint*)GetWindowLongPtrW(window, GWLP_USERDATA);
+            if (hint && hint->m_update) {
+                hint->m_update();
+            }
+            return 0;
+        }
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
+
+private:
+    void Draw() {
+        // The tile is half as big again as the icon, so it shows around what
+        // you're dragging. It grows a little as it lights up.
+        int side = m_icon.right - m_icon.left;
+        int size = std::max(16, side * 3 / 2);
+        float s = (float)size;
+        float inset = s * (0.02f + 0.10f * (1 - m_shown));
+        COLORREF accent = GetSysColor(COLOR_HIGHLIGHT);
+        IconCanvas canvas(size);
+        canvas.FillRoundedRect(inset, inset, s - inset, s - inset, s * 0.2f,
+                               MixColors(RGB(255, 255, 255), accent, 0.35f * m_shown),
+                               0.45f * m_shown, MixColors(accent, RGB(255, 255, 255), 0.35f),
+                               m_shown, std::max(2.0f, s / 28));
+
+        ShowCanvasInWindow(m_window, canvas,
+                           {m_icon.left - (size - side) / 2, m_icon.top - (size - side) / 2});
+    }
+
+    HWND m_window = nullptr;
+    std::function<void()> m_update;
+    RECT m_icon = {};
+    float m_shown = 0;
+};
+
+// Windows' own text by the pointer is a "drop description", kept with the
+// dragged data. What you're over sets it, and Explorer's drop source shows it.
+// It isn't always shown, and there's no sure way to tell. So rather than change
+// it, we take it away while our own label is there.
+class DropText {
+public:
+    explicit DropText(IDataObject* data) : m_data(data) {
+        m_format.cfFormat = (CLIPFORMAT)RegisterClipboardFormatW(CFSTR_DROPDESCRIPTION);
+        m_format.dwAspect = DVASPECT_CONTENT;
+        m_format.lindex = -1;
+        m_format.tymed = TYMED_HGLOBAL;
+        m_none.type = DROPIMAGE_NOIMAGE;  // And no text either.
+    }
+
+    // Takes the text away, or puts back what was there.
+    void Hide(bool hide) {
+        DROPDESCRIPTION current = {};
+        current.type = DROPIMAGE_INVALID;  // Means: Windows' usual pointer.
+        Read(&current);
+        bool hidden = current.type == m_none.type && !current.szMessage[0];
+        if (hide && !hidden) {
+            m_previous = current;
+            Write(m_none);
+            m_changed = true;
+        } else if (!hide && hidden && m_changed) {
+            Write(m_previous);
+            m_changed = false;
+        }
+    }
+
+private:
+    void Read(DROPDESCRIPTION* description) {
+        STGMEDIUM medium = {};
+        if (!m_data || FAILED(m_data->GetData(&m_format, &medium))) {
+            return;
+        }
+        if (medium.tymed == TYMED_HGLOBAL && GlobalSize(medium.hGlobal) >= sizeof(*description)) {
+            if (void* bytes = GlobalLock(medium.hGlobal)) {
+                memcpy(description, bytes, sizeof(*description));
+                GlobalUnlock(medium.hGlobal);
+            }
+        }
+        ReleaseStgMedium(&medium);
+    }
+
+    void Write(const DROPDESCRIPTION& description) {
+        STGMEDIUM medium = {};
+        medium.tymed = TYMED_HGLOBAL;
+        medium.hGlobal = GlobalAlloc(GMEM_MOVEABLE, sizeof(description));
+        if (!m_data || !medium.hGlobal) {
+            return;
+        }
+        if (void* bytes = GlobalLock(medium.hGlobal)) {
+            memcpy(bytes, &description, sizeof(description));
+            GlobalUnlock(medium.hGlobal);
+        }
+        // On success the data object owns the memory; otherwise we free it.
+        if (FAILED(m_data->SetData(&m_format, &medium, TRUE))) {
+            ReleaseStgMedium(&medium);
+        }
+    }
+
+    IDataObject* m_data;
+    FORMATETC m_format = {};
+    DROPDESCRIPTION m_none = {};
+    DROPDESCRIPTION m_previous = {};
+    bool m_changed = false;
+};
+
 class DropSourceSpy final : public IDropSource {
 public:
-    DropSourceSpy(IDropSource* explorerDropSource, HWND list,
+    DropSourceSpy(IDropSource* explorerDropSource, IDataObject* dataObject, HWND list,
                   IFolderView* folderView, std::vector<int> draggedIcons,
                   bool canGroup)
         : m_inner(explorerDropSource),
           m_list(list),
           m_folderView(folderView),
           m_draggedIcons(std::move(draggedIcons)),
-          m_canGroup(canGroup) {
+          m_canGroup(canGroup),
+          m_dropText(dataObject) {
         m_inner->AddRef();
+        if (m_canGroup) {
+            m_hint.Create([this] {
+                TrackHovered();
+                UpdateHint();
+            });
+        }
     }
 
     // Results, read after the drag finishes.
@@ -4841,12 +5186,7 @@ public:
                                                 DWORD keyState) override {
         HRESULT answer = m_inner->QueryContinueDrag(escapePressed, keyState);
 
-        // Keep track of which icon we're over, and since when.
-        int hovered = GetOtherIconUnderCursor();
-        if (hovered != m_lastHovered) {
-            m_lastHovered = hovered;
-            m_hoverStartTime = GetTickCount64();
-        }
+        int hovered = TrackHovered();
 
         if (answer == DRAGDROP_S_DROP) {
             dropped = true;
@@ -4866,15 +5206,72 @@ public:
         return answer;
     }
 
-    // "What should the mouse pointer look like?" We don't change it.
+    // "What should the mouse pointer look like?" Explorer decides, unless
+    // letting go will make a group. Then it's a normal arrow (it could be a
+    // "can't drop here" sign otherwise), with our label instead of its text.
     HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD effect) override {
-        return m_inner->GiveFeedback(effect);
+        m_lastEffect = effect;
+        m_feedbackGiven = true;
+        bool willGroup = WillGroup();
+        if (m_canGroup) {
+            m_dropText.Hide(willGroup);
+        }
+        m_label.Update(willGroup);
+        HRESULT result = m_inner->GiveFeedback(effect);
+        if (willGroup) {
+            SetCursor(LoadCursor(nullptr, IDC_ARROW));
+            return S_OK;
+        }
+        return result;
     }
 
 private:
     // "virtual" makes `delete this` in Release() safe. Without it, the
     // compiler warns that the wrong destructor could run.
     virtual ~DropSourceSpy() { m_inner->Release(); }
+
+    // Keeps track of which icon we're over, and since when.
+    int TrackHovered() {
+        int hovered = GetOtherIconUnderCursor();
+        if (hovered != m_lastHovered) {
+            m_lastHovered = hovered;
+            m_hoverStartTime = GetTickCount64();
+            DesktopItem target;
+            m_targetFits = hovered >= 0 && m_canGroup &&
+                           GetDesktopItem(m_folderView, m_list, hovered, &target) &&
+                           CanBeGrouped(target);
+        }
+        return hovered;
+    }
+
+    // Would letting go right now make a group?
+    bool WillGroup() {
+        return m_targetFits && TriggerMet(GetAsyncKeyState(VK_SHIFT) < 0 ? MK_SHIFT : 0);
+    }
+
+    // Shows the tile around the icon (see "Showing that a group will be made").
+    void UpdateHint() {
+        bool willGroup = WillGroup();
+        float strength = willGroup ? 1.0f : 0.0f;
+        if (m_targetFits && !willGroup && g_settings.trigger == GroupTrigger::Hover) {
+            // Still waiting: faint, and clearer as the time passes. Nothing for
+            // the first moment, so icons you only pass over don't flash.
+            ULONGLONG waited = GetTickCount64() - m_hoverStartTime;
+            if (waited >= 120) {
+                strength = 0.15f + 0.35f * std::min(1.0f, (float)waited / g_settings.hoverDelayMs);
+            }
+        }
+        m_hint.Step(m_targetFits ? IconPictureRect(m_list, m_lastHovered) : RECT{}, strength);
+
+        // Change the text now too, even if the mouse is still.
+        if (willGroup != m_saidNewGroup) {
+            m_saidNewGroup = willGroup;
+            if (m_feedbackGiven) {
+                GiveFeedback(m_lastEffect);
+            }
+        }
+        m_label.Update(willGroup);
+    }
 
     bool HoveredLongEnough() {
         return GetTickCount64() - m_hoverStartTime >=
@@ -4919,7 +5316,21 @@ private:
     bool m_canGroup;
     int m_lastHovered = -1;
     ULONGLONG m_hoverStartTime = 0;
+    bool m_targetFits = false;  // The icon we're over can go into a group.
+    bool m_saidNewGroup = false;
+    bool m_feedbackGiven = false;
+    DWORD m_lastEffect = 0;
+    DropHint m_hint;
+    DropLabel m_label;
+    DropText m_dropText;
     ULONG m_refCount = 1;
+
+public:
+    // The drag is over: take the tile and the label away.
+    void RemoveHint() {
+        m_hint.Remove();
+        m_label.Remove();
+    }
 };
 
 // The real DoDragDrop. Windhawk fills this in when it sets up the hook, and
@@ -4966,9 +5377,10 @@ HRESULT WINAPI DoDragDrop_Hook(IDataObject* dataObject, IDropSource* dropSource,
         }
     }
 
-    DropSourceSpy* spy = new DropSourceSpy(dropSource, list, folderView.Get(),
+    DropSourceSpy* spy = new DropSourceSpy(dropSource, dataObject, list, folderView.Get(),
                                            draggedIcons, canGroup);
     HRESULT result = DoDragDrop_Original(dataObject, spy, allowedEffects, effect);
+    spy->RemoveHint();
 
     if (spy->groupRequested) {
         // The target goes first, then whatever was dragged onto it.
@@ -5021,8 +5433,6 @@ HRESULT WINAPI DoDragDrop_Hook(IDataObject* dataObject, IDropSource* dropSource,
 std::wstring g_popupClassName;
 std::wstring g_panelClassName;  // The settings panel's (further down).
 std::wstring g_stageClassName;  // The animation window's (see OpenStage).
-bool g_windowClassesRegistered = false;
-HMODULE g_module = nullptr;  // This mod's DLL, needed to register the class.
 std::atomic<HWND> g_popupWindow{nullptr};
 
 // Which group's popup closed most recently, and when. Used so that clicking a
@@ -7743,6 +8153,15 @@ LRESULT CALLBACK StageWindowProc(HWND window, UINT message, WPARAM wParam, LPARA
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
+bool RegisterDropHintClass() {
+    WNDCLASSEXW windowClass = {};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.lpfnWndProc = DropHint::WindowProc;
+    windowClass.hInstance = g_module;
+    windowClass.lpszClassName = g_dropHintClassName.c_str();
+    return RegisterClassExW(&windowClass) != 0;
+}
+
 bool RegisterStageClass() {
     WNDCLASSEXW windowClass = {};
     windowClass.cbSize = sizeof(windowClass);
@@ -9968,28 +10387,8 @@ bool TryOpenGroup(HWND list, int index, OpenReason reason) {
     QuietIcon(list, index, reason != OpenReason::Hover && g_press.byMouse);
 
     // Where's the group on screen? The popup opens beside it, and grows out
-    // of its icon. LVIR_ICON asks for just the icon; LVIR_BOUNDS for the icon
-    // and its label together.
-    RECT iconRect = {};
-    iconRect.left = LVIR_ICON;
-    SendToList(list, LVM_GETITEMRECT, index, (LPARAM)&iconRect);
-    MapWindowPoints(list, nullptr, (POINT*)&iconRect, 2);
-
-    // That area is wider than the picture itself. Narrow it to the picture (a
-    // square in the middle), so the popup grows out of exactly that.
-    int areaWidth = iconRect.right - iconRect.left, areaHeight = iconRect.bottom - iconRect.top;
-    int side = std::min(areaWidth, areaHeight);
-    LRESULT imageList = 0;
-    int imageWidth = 0, imageHeight = 0;
-    if (SendToList(list, LVM_GETIMAGELIST, LVSIL_NORMAL, 0, &imageList) && imageList &&
-        ImageList_GetIconSize((HIMAGELIST)imageList, &imageWidth, &imageHeight) &&
-        imageWidth >= side / 2 && imageWidth <= side) {
-        side = imageWidth;
-    }
-    iconRect.left += (areaWidth - side) / 2;
-    iconRect.top += (areaHeight - side) / 2;
-    iconRect.right = iconRect.left + side;
-    iconRect.bottom = iconRect.top + side;
+    // of its icon. LVIR_BOUNDS asks for the icon and its label together.
+    RECT iconRect = IconPictureRect(list, index);
 
     RECT itemRect = {};
     itemRect.left = LVIR_BOUNDS;
@@ -10389,8 +10788,9 @@ void RegisterWindowClasses() {
     g_popupClassName = L"DesktopAppGroups_Popup_" + suffix;
     g_panelClassName = L"DesktopAppGroups_Settings_" + suffix;
     g_stageClassName = L"DesktopAppGroups_Stage_" + suffix;
-    g_windowClassesRegistered =
-        RegisterPopupClass() && RegisterPanelClass() && RegisterStageClass();
+    g_dropHintClassName = L"DesktopAppGroups_DropHint_" + suffix;
+    g_windowClassesRegistered = RegisterPopupClass() && RegisterPanelClass() &&
+                                RegisterStageClass() && RegisterDropHintClass();
     if (!g_windowClassesRegistered) {
         Wh_Log(L"Couldn't register the popup's window classes (error %u)",
                (unsigned)GetLastError());
@@ -10494,6 +10894,7 @@ void Wh_ModUninit() {
         UnregisterClassW(g_popupClassName.c_str(), g_module);
         UnregisterClassW(g_panelClassName.c_str(), g_module);
         UnregisterClassW(g_stageClassName.c_str(), g_module);
+        UnregisterClassW(g_dropHintClassName.c_str(), g_module);
         g_windowClassesRegistered = false;
     }
 
