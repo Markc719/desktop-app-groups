@@ -959,6 +959,7 @@ Made for Windows 11.
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <functional>
@@ -4677,6 +4678,72 @@ constexpr UINT kMsgFinishRename = WM_APP + 1;
 // Another message of our own: "close right now, no animation". Used when the
 // mod is being unloaded, since its code is about to be removed from Explorer.
 constexpr UINT kMsgCloseNow = WM_APP + 2;
+constexpr UINT kMsgPopupFrame = WM_APP + 3;
+
+// Only the window thread renders. The wait callback posts one frame request,
+// and the window rearms the timer after handling it, skipping missed deadlines.
+class PopupFrameTimer {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    PopupFrameTimer(HWND window, UINT_PTR id, UINT refreshRate)
+        : m_window(window), m_id(id), m_period(std::chrono::nanoseconds(1000000000 / refreshRate)),
+          m_deadline(Clock::now()) {
+        m_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_MODIFY_STATE | SYNCHRONIZE);
+        if (m_timer) {
+            m_wait = CreateThreadpoolWait(OnReady, this, nullptr);
+        }
+    }
+
+    PopupFrameTimer(const PopupFrameTimer&) = delete;
+    PopupFrameTimer& operator=(const PopupFrameTimer&) = delete;
+
+    ~PopupFrameTimer() {
+        if (m_wait) {
+            SetThreadpoolWait(m_wait, nullptr, nullptr);
+            WaitForThreadpoolWaitCallbacks(m_wait, TRUE);
+            CloseThreadpoolWait(m_wait);
+        }
+        if (m_timer) {
+            CloseHandle(m_timer);
+        }
+    }
+
+    bool ArmNext() {
+        if (!m_wait) {
+            return false;
+        }
+        auto now = Clock::now();
+        if (m_deadline <= now) {
+            m_deadline += ((now - m_deadline) / m_period + 1) * m_period;
+        }
+        using TimerTicks = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
+        LARGE_INTEGER due = {};
+        due.QuadPart = -std::chrono::ceil<TimerTicks>(m_deadline - now).count();
+        if (!SetWaitableTimer(m_timer, &due, 0, nullptr, nullptr, FALSE)) {
+            return false;
+        }
+        SetThreadpoolWait(m_wait, m_timer, nullptr);
+        return true;
+    }
+
+    bool Matches(WPARAM id) const { return id == m_id; }
+    bool Overdue() const { return Clock::now() - m_deadline > std::chrono::milliseconds(50); }
+
+private:
+    static void CALLBACK OnReady(PTP_CALLBACK_INSTANCE, void* context, PTP_WAIT, TP_WAIT_RESULT) {
+        const auto* timer = static_cast<const PopupFrameTimer*>(context);
+        PostMessageW(timer->m_window, kMsgPopupFrame, timer->m_id, 0);
+    }
+
+    HWND m_window;
+    UINT_PTR m_id;
+    Clock::duration m_period;
+    Clock::time_point m_deadline;
+    HANDLE m_timer = nullptr;
+    PTP_WAIT m_wait = nullptr;
+};
 
 // The settings panel (further down) is opened from the popup.
 void ToggleSettingsPanel(HWND popup);
@@ -4736,9 +4803,10 @@ struct {
     SIZE layoutSize = {};         // The popup's full size. While it's
                                   // animating, the window is smaller.
     int animation = 0;            // 0 = none, 1 = opening, 2 = closing.
-    ULONGLONG animationStart = 0;
+    std::chrono::steady_clock::time_point animationStart;
     RECT iconRect = {};           // The group's icon on screen...
     RECT fullRect = {};           // ...and the popup's full position.
+    std::unique_ptr<PopupFrameTimer> frameTimer;
     float contentOpacity = 1;     // Fades the contents in and out.
     RECT itemRect = {};           // The group's icon and label on screen.
     RECT workArea = {};           // The screen, minus the taskbar.
@@ -5146,6 +5214,7 @@ void ResetItemIcons() {
 }
 
 void FreePopupResources() {
+    g_popup.frameTimer.reset();
     g_popup.items.clear();
     for (HFONT* font : {&g_popup.titleFont, &g_popup.labelFont, &g_popup.symbolFont}) {
         if (*font) {
@@ -6358,11 +6427,43 @@ void ShowContextMenu(HWND window, const std::wstring& path, POINT screenPoint) {
 //
 // Like a Start menu folder, the popup grows out of the group's icon as it
 // opens, with its contents fading in, and shrinks back into the icon as it
-// closes. A timer moves the window a step at a time (about 60 times a
-// second). How far along it should be is worked out from the time since the
-// animation started, so it takes the same time even if a step runs late.
+// closes. Frame requests follow the refresh rate of the popup's display.
+// Animation progress uses elapsed time, so late frames don't slow it down.
 
 constexpr UINT_PTR kOpenCloseTimer = 2;
+
+UINT PopupRefreshRate() {
+    HMONITOR monitor = MonitorFromRect(&g_popup.fullRect, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW info = {};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    if (GetMonitorInfoW(monitor, &info) &&
+        EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+        mode.dmDisplayFrequency >= 10 && mode.dmDisplayFrequency <= 1000) {
+        return mode.dmDisplayFrequency;
+    }
+    return 60;
+}
+
+bool UseLegacyOpenCloseTimer(HWND window) {
+    g_popup.frameTimer.reset();
+    return SetTimer(window, kOpenCloseTimer, 15, nullptr) != 0;
+}
+
+bool StartOpenCloseTimer(HWND window) {
+    if (g_popup.frameTimer) {
+        return true;
+    }
+    static UINT_PTR nextTimerId = 0;  // Only accessed on the desktop thread.
+    auto timer = std::make_unique<PopupFrameTimer>(window, ++nextTimerId, PopupRefreshRate());
+    // A low-priority watchdog recovers if a frame request cannot be delivered.
+    if (timer->ArmNext() && SetTimer(window, kOpenCloseTimer, 100, nullptr)) {
+        g_popup.frameTimer = std::move(timer);
+        return true;
+    }
+    return UseLegacyOpenCloseTimer(window);
+}
 // How long opening takes is a setting ("Animation length"); closing takes
 // three quarters of that, as closing should feel quicker.
 int OpenCloseMilliseconds(bool opening) {
@@ -6377,9 +6478,12 @@ RECT BlendRects(const RECT& from, const RECT& to, float progress) {
 }
 
 void StepOpenClose(HWND window) {
+    if (!g_popup.animation) return;
     bool opening = g_popup.animation == 1;
     int duration = OpenCloseMilliseconds(opening);
-    float time = std::min(1.0f, (GetTickCount64() - g_popup.animationStart) / (float)duration);
+    float elapsed = std::chrono::duration<float, std::milli>(
+        std::chrono::steady_clock::now() - g_popup.animationStart).count();
+    float time = std::min(1.0f, elapsed / duration);
 
     // "Easing" curves, so the motion doesn't start and stop abruptly:
     // opening starts fast and slows down as it settles; closing starts
@@ -6395,6 +6499,7 @@ void StepOpenClose(HWND window) {
     InvalidateRect(window, nullptr, FALSE);
 
     if (time >= 1) {
+        g_popup.frameTimer.reset();
         KillTimer(window, kOpenCloseTimer);
         if (opening) {
             g_popup.animation = 0;
@@ -6405,10 +6510,28 @@ void StepOpenClose(HWND window) {
     }
 }
 
+void HandleOpenCloseFrame(HWND window, WPARAM timerId) {
+    if (!g_popup.frameTimer || !g_popup.frameTimer->Matches(timerId)) {
+        return;
+    }
+    StepOpenClose(window);
+    if (g_popupWindow == window) {
+        UpdateWindow(window);
+    }
+    if (g_popup.frameTimer && g_popup.frameTimer->Matches(timerId) &&
+        !g_popup.frameTimer->ArmNext()) {
+        g_popup.frameTimer.reset();
+        // The watchdog already owns a WM_TIMER. Leave it active as a fallback.
+        UseLegacyOpenCloseTimer(window);
+    }
+}
+
 void StartOpenClose(HWND window, int animation) {
     g_popup.animation = animation;
-    g_popup.animationStart = GetTickCount64();
-    SetTimer(window, kOpenCloseTimer, 15, nullptr);
+    g_popup.animationStart = std::chrono::steady_clock::now();
+    if (!StartOpenCloseTimer(window)) {
+        g_popup.animationStart -= std::chrono::milliseconds(OpenCloseMilliseconds(animation == 1));
+    }
     StepOpenClose(window);
 }
 
@@ -6753,9 +6876,22 @@ LRESULT CALLBACK PopupWindowProc(HWND window, UINT message, WPARAM wParam,
             DestroyWindow(window);
             return 0;
 
+        case kMsgPopupFrame:
+            HandleOpenCloseFrame(window, wParam);
+            return 0;
+
         case WM_TIMER:
             if (wParam == kOpenCloseTimer) {
+                if (g_popup.frameTimer) {
+                    if (!g_popup.frameTimer->Overdue()) {
+                        return 0;
+                    }
+                    UseLegacyOpenCloseTimer(window);
+                }
                 StepOpenClose(window);
+                if (g_popupWindow == window) {
+                    UpdateWindow(window);
+                }
                 return 0;
             }
             if (wParam == kAnimationTimer) {
